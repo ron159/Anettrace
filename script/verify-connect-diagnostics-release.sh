@@ -56,6 +56,8 @@ host_prefix="anettrace-${version}-host-tools"
 host_members="$(tar -tjf "$asset_dir/$host_archive")"
 for member in \
 	VERSION SOURCE_COMMIT README.md LICENSE docs/connect-diagnostics.md \
+	docs/hook-startup-baseline.md tools/benchmark_android_startup.py \
+	tests/android/socket_chain_workload.c \
 	docs/network-performance-report.md schemas/network-performance-v1.schema.json \
 	docs/analysis-skill.md skills/anettrace-analysis/SKILL.md \
 	skills/anettrace-analysis/agents/openai.yaml skills/anettrace-analysis/requirements.txt \

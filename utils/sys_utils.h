@@ -15,6 +15,7 @@
 #include "time_utils.h"
 
 extern int log_level;
+void trace_startup_mark(const char *stage);
 
 int	execf(char *output, char *fmt, ...);
 int	exec(char *cmd, char *output);

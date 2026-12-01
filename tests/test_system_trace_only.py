@@ -64,8 +64,8 @@ def varint(n):
     out.append(n)
     return bytes(out)
 def emit():
-    # A timestamped TracePacket, using the monotonic clock.
-    packet = b"\x40" + varint(time.monotonic_ns()) + b"\x58\x03"
+    # Stamp packets with the same POSIX clock as the native trim cutoff on macOS and Linux.
+    packet = b"\x40" + varint(time.clock_gettime_ns(time.CLOCK_MONOTONIC)) + b"\x58\x03"
     if os.environ.get("TRIM_EVENTS"):
         packet = (b"\x40" + varint(time.clock_gettime_ns(time.CLOCK_MONOTONIC)) + b"\xd0\x03\x03"
                   + b"\x5a\x02\x48\x03")  # monotonic TrackEvent instant

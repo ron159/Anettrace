@@ -154,23 +154,34 @@ static int probe_trace_load()
 	);
 	int i = 0, load_err;
 
+	trace_startup_mark("skel_open_begin");
 	skel = kprobe__open_opts(&opts);
 	if (!skel) {
 		pr_err("failed to open kprobe-based eBPF\n");
 		goto err;
 	}
+	trace_startup_mark("skel_open_end");
 	pr_debug("eBPF is opened successfully\n");
 
 	/* set the max entries of perf event map to current cpu count */
 	bpf_map__set_max_entries(skel->maps.m_event, get_nprocs_conf());
 	if (!trace_ctx.bpf_args.wakeup_chain)
 		bpf_map__set_max_entries(skel->maps.m_network_wakeups, 1);
-	bpf_func_init(skel, BPF_PROG_TYPE_KPROBE);
+#ifndef BPF_NO_GLOBAL_DATA
+	trace_startup_mark("helper_probe_begin");
+	skel->rodata->bpf_func_exist[BPF_LOCAL_FUNC_jiffies64] =
+		libbpf_probe_bpf_helper(BPF_PROG_TYPE_KPROBE, BPF_FUNC_jiffies64, NULL) == 1;
+	trace_startup_mark("helper_probe_end");
+	skel->rodata->capture_trace_mode = trace_ctx.bpf_args.trace_mode;
+#endif
 
 	trace_ctx.obj = skel->obj;
+	trace_startup_mark("autoload_begin");
 	load_err = trace_pre_load();
-	if (!load_err)
-		load_err = kprobe__load(skel);
+	if (!load_err) {
+		trace_startup_mark("autoload_end");
+		load_err = trace_load_skeleton(skel->skeleton, trace_ctx.args.verifier_stats);
+	}
 	if (load_err) {
 		pr_err("failed to load kprobe-based eBPF (error %d); use --libbpf-debug for verifier details\n", load_err);
 		goto err;
@@ -193,6 +204,13 @@ static bool is_trace_supported(trace_t *trace)
 	struct bpf_program *prog;
 	int err;
 
+	if (!tmp) {
+		pr_verb("failed to open kernel feature probe for trace: %s\n", trace->prog);
+		return false;
+	}
+#ifndef BPF_NO_GLOBAL_DATA
+	tmp->rodata->capture_trace_mode = trace_ctx.bpf_args.trace_mode;
+#endif
 	bpf_object__for_each_program(prog, tmp->obj) {
 		if (strcmp(trace->prog, bpf_program__name(prog)) != 0)
 			bpf_program__set_autoload(prog, false);

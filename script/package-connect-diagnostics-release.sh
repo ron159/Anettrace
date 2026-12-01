@@ -36,17 +36,20 @@ host_name="anettrace-${version}-host-tools"
 host_root="$staging_root/$host_name"
 source_commit="$(git -C "$root" rev-parse --verify 'HEAD^{commit}')"
 mkdir -p "$host_root/docs" "$host_root/schemas" \
-	"$host_root/tools/perfetto_sql"
+	"$host_root/tools/perfetto_sql" "$host_root/tests/android"
 
 cp "$root/VERSION" "$root/README.md" "$root/LICENSE" "$host_root/"
 printf '%s\n' "$source_commit" > "$host_root/SOURCE_COMMIT"
 cp "$root/docs/connect-diagnostics.md" "$host_root/docs/"
+cp "$root/docs/hook-startup-baseline.md" "$host_root/docs/"
+cp "$root/tests/android/socket_chain_workload.c" "$host_root/tests/android/"
 cp "$root/docs/network-performance-report.md" "$host_root/docs/"
 cp "$root/docs/analysis-skill.md" "$host_root/docs/"
 cp "$root/docs/perfetto-chain.md" "$root/docs/packet-flow-foundations.md" "$host_root/docs/"
 cp "$root/schemas/connect-diagnostics-v1.schema.json" "$host_root/schemas/"
 cp "$root/schemas/network-performance-v1.schema.json" "$host_root/schemas/"
 cp "$root/tools/anettrace_to_perfetto.py" \
+	"$root/tools/benchmark_android_startup.py" \
 	"$root/tools/capture_android_trace.py" \
 	"$root/tools/connect_diagnostics.py" \
 	"$root/tools/network_report.py" \

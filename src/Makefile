@@ -7,7 +7,7 @@ prog-anettrace-origin = \
 		$(utils)/arg_parse.c $(utils)/sys_utils.c \
 		$(utils)/time_utils.c \
 		$(utils)/bpf_utils.c \
-		trace.c trace_probe.c output.c trace_tracing.c traffic.c traffic_display.c \
+	trace.c trace_load.c trace_probe.c output.c trace_tracing.c traffic.c traffic_display.c \
 		traffic_history.c \
 		analysis.c trace_group.c perfetto_export.c trace_capture.c \
 		perfetto_config.c perfetto_trim.c capture_queue.c dropreason.c rstreason.c

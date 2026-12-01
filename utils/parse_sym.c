@@ -22,6 +22,7 @@ static int sym_init_data()
 	if (proc_syms)
 		return 0;
 
+	trace_startup_mark("symbols_read_begin");
 	f = fopen("/proc/kallsyms", "r");
 	if (!f) {
 		pr_err("/proc/kallsyms is not founded!\n");
@@ -46,6 +47,7 @@ static int sym_init_data()
 	}
 	*cur = '\0';
 	fclose(f);
+	trace_startup_mark("symbols_read_end");
 
 	return 0;
 }
@@ -213,6 +215,9 @@ static struct symbol_record *name_index;
 static size_t name_count;
 static struct symbol_record *wanted_names;
 static size_t wanted_count;
+/* For each first byte, record possible base-name lengths modulo 64.
+ * Collisions only trigger an extra exact lookup in wanted_names. */
+static unsigned long long family_lengths[256];
 
 /* Keep the original address-ordered text intact for stack symbolization. */
 static bool next_symbol_record(const char **next, struct symbol_record *record)
@@ -298,6 +303,9 @@ static bool indexed_family(const struct symbol_record *record)
 {
 	struct symbol_record key = { .name = record->name, .length = base_length(record) };
 
+	if (key.length && !(family_lengths[(unsigned char)key.name[0]] &
+			    (1ULL << (key.length % 64))))
+		return false;
 	return bsearch(&key, wanted_names, wanted_count, sizeof(*wanted_names),
 		       compare_symbol_names) != NULL;
 }
@@ -310,6 +318,7 @@ void sym_release_name_index(void)
 	free(wanted_names);
 	wanted_names = NULL;
 	wanted_count = 0;
+	memset(family_lengths, 0, sizeof(family_lengths));
 }
 
 /* The caller keeps the base names (up to the first dot) alive until release.
@@ -323,13 +332,16 @@ void sym_prepare_name_index(const char *const *names, size_t count)
 	sym_release_name_index();
 	if (!count || sym_init_data())
 		return;
+	trace_startup_mark("symbols_index_begin");
 	wanted_names = calloc(count, sizeof(*wanted_names));
 	if (!wanted_names)
-		return;
+		goto fallback;
 	wanted_count = count;
 	for (i = 0; i < count; i++) {
 		wanted_names[i].name = names[i];
 		wanted_names[i].length = strcspn(names[i], ".");
+		family_lengths[(unsigned char)names[i][0]] |=
+			1ULL << (wanted_names[i].length % 64);
 	}
 	qsort(wanted_names, count, sizeof(*wanted_names), compare_symbol_names);
 
@@ -350,10 +362,14 @@ void sym_prepare_name_index(const char *const *names, size_t count)
 		}
 		name_index[name_count++] = record;
 	}
+	trace_startup_mark("symbols_index_end");
+	trace_startup_mark("symbols_sort_begin");
 	if (name_count)
 		qsort(name_index, name_count, sizeof(*name_index), compare_symbol_names);
+	trace_startup_mark("symbols_sort_end");
 	return;
 fallback:
+	trace_startup_mark("symbols_index_end");
 	sym_release_name_index();
 }
 

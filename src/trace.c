@@ -30,7 +30,7 @@ trace_ops_t *trace_ops_all[] = { &tracing_ops, &probe_ops };
 static struct timespec startup_start;
 static bool startup_wait_sample;
 
-static void trace_startup_mark(const char *stage)
+void trace_startup_mark(const char *stage)
 {
 	struct timespec now;
 	double elapsed_ms;
@@ -1082,6 +1082,7 @@ static int trace_prepare_traces()
 	}
 	sym_prepare_name_index(functions, count);
 
+	trace_startup_mark("symbols_query_begin");
 	/* make the programs that target kernel function can't be found
 	 * load manually.
 	 */
@@ -1103,6 +1104,7 @@ static int trace_prepare_traces()
 			return err;
 	}
 
+	trace_startup_mark("symbols_query_end");
 	trace_startup_mark("symbols_end");
 	pr_debug("finished to resolve kernel symbol\n");
 	trace_prepare_status();
@@ -1550,6 +1552,7 @@ int trace_poll()
 	if (map_fd < 0)
 		return map_fd;
 
+	trace_startup_mark("perf_buffer_begin");
 	for (;;) {
 #if defined(LIBBPF_MAJOR_VERSION) && (LIBBPF_MAJOR_VERSION >= 1)
 		pb = perf_buffer__new(map_fd, pages, poll_handler_wrap,
@@ -1576,7 +1579,9 @@ int trace_poll()
 			"retrying with %zu pages/CPU\n", pages, pages / 2);
 		pages /= 2;
 	}
+	trace_startup_mark("perf_buffer_end");
 	if (trace_ctx.args.capture_trace) {
+		trace_startup_mark("export_queue_begin");
 		err = capture_queue_start(queue_bytes);
 		if (err) {
 			pr_err("failed to start capture exporter: %s\n", strerror(-err));
@@ -1584,6 +1589,7 @@ int trace_poll()
 			return err;
 		}
 		capture_async = true;
+		trace_startup_mark("export_queue_end");
 	}
 	pr_info("BPF perf buffer: %zu pages/CPU (%zu KiB/CPU); export queue: %u MiB\n",
 		pages, pages * (size_t)sysconf(_SC_PAGESIZE) / 1024,

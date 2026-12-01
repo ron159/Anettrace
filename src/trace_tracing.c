@@ -160,30 +160,38 @@ static int tracing_trace_load()
 		.btf_custom_path = trace_ctx.args.btf_path,
 	);
 
+	trace_startup_mark("skel_open_begin");
 	skel = tracing__open_opts(&opts);
 	if (!skel) {
 		pr_err("failed to open tracing-based eBPF\n");
 		goto err;
 	}
+	trace_startup_mark("skel_open_end");
 	pr_debug("eBPF is opened successfully\n");
 
 	/* set the max entries of perf event map to current cpu count */
 	bpf_map__set_max_entries(skel->maps.m_event, get_nprocs_conf());
 	if (!trace_ctx.bpf_args.wakeup_chain)
 		bpf_map__set_max_entries(skel->maps.m_network_wakeups, 1);
-	bpf_func_init(skel, BPF_PROG_TYPE_TRACING);
 
+#ifndef BPF_NO_GLOBAL_DATA
+	skel->rodata->capture_trace_mode = trace_ctx.bpf_args.trace_mode;
+#endif
 	trace_ctx.obj = skel->obj;
 	tracing_load_rules();
+	trace_startup_mark("helper_probe_begin");
 	tracing_check_args();
+	trace_startup_mark("helper_probe_end");
 
+	trace_startup_mark("autoload_begin");
 	if (trace_pre_load()) {
 		pr_err("failed to prepare load\n");
 		goto err;
 	}
 
 	tracing_adjust_target();
-	if (tracing__load(skel)) {
+	trace_startup_mark("autoload_end");
+	if (trace_load_skeleton(skel->skeleton, trace_ctx.args.verifier_stats)) {
 		pr_err("failed to load tracing-based eBPF\n");
 		goto err;
 	}
