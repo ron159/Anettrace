@@ -10,7 +10,7 @@ function = helpers.function
 class MonitorFilterTests(unittest.TestCase):
     run_source = helpers.FlowIdentityTests.run_source
 
-    def capture_helpers(self):
+    def capture_helpers(self, fixed_mode=None):
         source = (ROOT / "src/progs/core.c").read_text()
         # Keep the production retval/matched union and filter argument layout.
         shared = (ROOT / "src/progs/shared.h").read_text()
@@ -19,11 +19,13 @@ class MonitorFilterTests(unittest.TestCase):
         context = (ROOT / "src/progs/core.h").read_text()
         context = context.split("/* init the skb by the index of func args */")[0]
         context += "\n#endif\n"
+        mode_source = ("#define BPF_NO_GLOBAL_DATA 1\n" if fixed_mode is None else
+                       f"static const volatile u32 capture_trace_mode = {fixed_mode};\n")
         code = r'''
 typedef int32_t s32;
 typedef long long s64;
 #define TRACE_MAX 256
-''' + shared + context + r'''
+''' + shared + context + mode_source + r'''
 #define __PROG_TYPE_TRACING 1
 #define auto_inline
 #define pr_debug_skb(...) ((void)0)
@@ -73,9 +75,26 @@ static u32 perfetto_socket_generation(struct sock *sk, bool create) { return 1; 
 static void get_ret(context_info_t *info) {}
 static void perfetto_io_exit(u16 func) {}
 ''' + "".join(function(source, name) for name in (
-            "mode_has_context", "trace_mode_latency", "func_is_free",
+            "session_mode", "mode_has_context", "trace_mode_latency", "func_is_free",
             "try_set_latency", "handle_entry"))
         return code
+
+    def test_loaded_mode_preserves_context_and_latency_selection(self):
+        for mode, context, latency in (("TRACE_MODE_BASIC_MASK", "0", "0"),
+                                       ("TRACE_MODE_TIMELINE_MASK", "1", "0"),
+                                       ("TRACE_MODE_LATENCY_MASK", "1", "1"),
+                                       ("TRACE_MODE_RTT_MASK", "0", "0")):
+            for fixed in (False, True):
+                with self.subTest(mode=mode, fixed=fixed):
+                    # Before ready, m_config can still be zero. A frozen mode
+                    # is available as soon as programs have been loaded.
+                    body = f"""
+bpf_args_t args = {{.trace_mode={0 if fixed else mode}}};
+printf("%d %d %d", session_mode(&args) == {mode},
+       mode_has_context(&args), trace_mode_latency(&args));
+"""
+                    code = self.capture_helpers(mode if fixed else None)
+                    self.assertEqual(self.run_source(code, body), ["1", context, latency])
 
     def assert_filter_rejected(self, setup):
         result = self.run_source(self.capture_helpers(), r'''

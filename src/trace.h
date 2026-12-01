@@ -136,6 +136,7 @@ typedef struct trace_args {
 	char *tcp_flags;
 	char *perfetto_events;
 	bool capture_trace;
+	bool verifier_stats;
 	bool system_trace_only;
 	bool ring_buffer;
 	bool trace_detail;
@@ -331,6 +332,7 @@ void trace_show(trace_group_t *group);
 void init_trace_group();
 trace_group_t *search_trace_group(char *name);
 int trace_prepare();
+int trace_load_skeleton(struct bpf_object_skeleton *skel, bool verifier_stats);
 int trace_bpf_load_and_attach();
 int trace_poll();
 bool trace_analyzer_enabled(struct analyzer *analyzer);

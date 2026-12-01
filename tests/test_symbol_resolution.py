@@ -30,6 +30,7 @@ static void *index_realloc(void *p, size_t size) {
 }
 #define calloc index_calloc
 #define realloc index_realloc
+#define trace_startup_mark(stage) ((void)0)
 static char *proc_syms;
 static int sym_init_data(void) { return 0; }
 ''' + constants + resolver + f'''
@@ -102,6 +103,14 @@ int main(int argc, char **argv) {{
     if (name_count || sym_search_unique("missing.", result, sizeof(result), true)) return 5;
     if (sym_search_unique("netlink", result, sizeof(result), false) != SYM_KERNEL) return 6;
 '''), (0, ''))
+
+    def test_family_filter_collisions_still_use_exact_base_names(self):
+        long_base = 'n' + 'x' * 66
+        fixture = (f'00 T {long_base}.isra.1\n00 d net\n00 T new\n'
+                   '00 t net.constprop.1\n')
+        self.assertEqual(self.query(fixture, 'net.', partial=True, setup=r'''
+    if (!fail_index_allocation && !fail_index_growth && name_count != 2) return 1;
+'''), (2, 'net.constprop.1'))
 
     def test_duplicate_zero_addresses_are_ambiguous(self):
         self.assertEqual(self.query(

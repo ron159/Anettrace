@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 // Deterministic TCP/UDP echo traffic for socket-to-packet trace validation.
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#include <pthread.h>
+#else
+#include <sys/prctl.h>
+#endif
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -11,7 +17,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -23,10 +28,19 @@
 
 struct options {
 	const char *protocol, *host;
-	int port, rounds, chunks, bytes, delay_ms, interval_ms, start_delay_ms;
+	int family, port, rounds, chunks, bytes, delay_ms, interval_ms, start_delay_ms;
 	uid_t uid;
 	bool set_uid;
 };
+
+static void set_task_name(const char *name)
+{
+#ifdef __APPLE__
+	pthread_setname_np(name);
+#else
+	prctl(PR_SET_NAME, name, 0, 0, 0);
+#endif
+}
 
 static void fail(const char *message)
 {
@@ -98,7 +112,7 @@ static void send_bytes(int fd, const unsigned char *data, size_t size)
 static void echo_server(int fd, int type, const struct options *options)
 {
 	unsigned char buffer[MAX_BYTES * MAX_CHUNKS];
-	prctl(PR_SET_NAME, type == SOCK_STREAM ? "chain_tcp_srv" : "chain_udp_srv", 0, 0, 0);
+	set_task_name(type == SOCK_STREAM ? "chain_tcp_srv" : "chain_udp_srv");
 	if (type == SOCK_STREAM) {
 		int accepted = accept(fd, NULL, NULL);
 		if (accepted < 0)
@@ -136,14 +150,16 @@ static void run_protocol(int type, const struct options *options)
 	struct sockaddr_storage peer = {};
 	struct sockaddr_in *ipv4 = (void *)&peer;
 	struct sockaddr_in6 *ipv6 = (void *)&peer;
-	int family = options->host && strchr(options->host, ':') ? AF_INET6 : AF_INET;
+	int family = options->family;
 	socklen_t peer_size = family == AF_INET ? sizeof(*ipv4) : sizeof(*ipv6);
-	const char *host = options->host ? options->host : "127.0.0.1";
+	const char *host = options->host;
 	const char *protocol = type == SOCK_STREAM ? "tcp" : "udp";
 	pid_t server = -1;
 	unsigned char expected[MAX_BYTES * MAX_CHUNKS], reply[MAX_BYTES * MAX_CHUNKS];
 	int fd;
 
+	if (!host)
+		host = family == AF_INET6 ? "::1" : "127.0.0.1";
 	if (family == AF_INET) {
 		ipv4->sin_family = AF_INET;
 		ipv4->sin_port = htons((uint16_t)options->port);
@@ -238,21 +254,26 @@ static void run_protocol(int type, const struct options *options)
 int main(int argc, char **argv)
 {
 	struct options options = { .protocol = "both", .rounds = 8, .chunks = 3,
-		.bytes = 512, .delay_ms = 50, .interval_ms = 20, .start_delay_ms = 1000 };
+		.bytes = 512, .delay_ms = 50, .interval_ms = 20, .start_delay_ms = 1000,
+		.family = AF_UNSPEC };
 	for (int i = 1; i < argc; i++) {
 		const char *option = argv[i];
 		if (!strcmp(option, "--help")) {
-			puts("socket-chain-workload [--protocol tcp|udp|both] [--uid UID]\n"
+			puts("socket-chain-workload [--protocol tcp|udp|both] [--uid UID] [--family ipv4|ipv6]\n"
 			     "  [--host NUMERIC_IP --port PORT] [--rounds N] [--chunks N]\n"
 			     "  [--bytes N] [--delay-ms N] [--interval-ms N] [--start-delay-ms N]\n"
-			     "Default: fork loopback echo servers; delay-ms delays local echoes.\n"
+			     "Default: fork IPv4 loopback echo servers; delay-ms delays local echoes.\n"
 			     "Remote mode requires a byte-for-byte TCP/UDP echo server.");
 			return 0;
 		}
 		if (++i >= argc)
 			invalid("missing option value");
 		if (!strcmp(option, "--protocol")) options.protocol = argv[i];
-		else if (!strcmp(option, "--host")) options.host = argv[i];
+		else if (!strcmp(option, "--family")) {
+			if (!strcmp(argv[i], "ipv4")) options.family = AF_INET;
+			else if (!strcmp(argv[i], "ipv6")) options.family = AF_INET6;
+			else invalid("--family must be ipv4 or ipv6");
+		} else if (!strcmp(option, "--host")) options.host = argv[i];
 		else if (!strcmp(option, "--port")) options.port = number(argv[i], 1, 65535);
 		else if (!strcmp(option, "--rounds")) options.rounds = number(argv[i], 1, 10000);
 		else if (!strcmp(option, "--chunks")) options.chunks = number(argv[i], 1, MAX_CHUNKS);
@@ -270,8 +291,13 @@ int main(int argc, char **argv)
 		invalid("--protocol must be tcp, udp, or both");
 	if ((options.host && !options.port) || (!options.host && options.port))
 		invalid("--host and --port must be used together");
+	int host_family = options.host && strchr(options.host, ':') ? AF_INET6 : AF_INET;
+	if (options.family == AF_UNSPEC)
+		options.family = host_family;
+	else if (options.host && options.family != host_family)
+		invalid("--host address must match --family");
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	prctl(PR_SET_NAME, "chain_client", 0, 0, 0);
+	set_task_name("chain_client");
 	if (options.set_uid && (setgid(options.uid) || setuid(options.uid)))
 		fail("setgid/setuid");
 	printf("ready pid=%d uid=%u mode=%s start_delay_ms=%d\n", getpid(), getuid(),

@@ -474,6 +474,11 @@ static void do_parse_args(int argc, char *argv[])
 			.desc = "show debug information",
 		},
 		{
+			.lname = "verifier-stats", .dest = &trace_args->verifier_stats,
+			.type = OPTION_BOOL,
+			.desc = "report per-program verifier statistics for packet tracing",
+		},
+		{
 			.lname = "libbpf-debug", .dest = &libbpf_debug,
 			.type = OPTION_BOOL,
 			.desc = "show libbpf debug information",
@@ -556,6 +561,10 @@ static void do_parse_args(int argc, char *argv[])
 	}
 	if (trace_args->traffic_ui)
 		trace_args->traffic = true;
+	if (trace_args->verifier_stats && trace_args->traffic && !trace_args->capture_trace) {
+		pr_err("--traffic requires --capture-trace to report --verifier-stats\n");
+		goto err;
+	}
 	if (capture_queue_set &&
 	    (!trace_args->capture_trace || !trace_args->capture_queue_mib ||
 	     trace_args->capture_queue_mib > 512)) {

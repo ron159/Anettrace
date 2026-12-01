@@ -14,4 +14,4 @@ complete -W '-s --saddr -d --daddr --addr -p -D --dport -S --sport -P --port
              --tiny-show --trace-stack --trace-matcher --trace-noclone
              --func-stats --rate-limit --btf-path
 
-             -v --debug --libbpf-debug --bpf-debug -h --help -V --version' anettrace
+             -v --debug --verifier-stats --libbpf-debug --bpf-debug -h --help -V --version' anettrace

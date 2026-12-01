@@ -131,6 +131,7 @@ typedef long long s64;
 typedef int32_t s32;
 #include "src/progs/shared.h"
 #include "src/progs/core.h"
+#define BPF_NO_GLOBAL_DATA 1
 #include "src/progs/kprobe_trace.h"
 #include "src/rx_context.h"
 struct sk_buff { u64 head; struct { struct { int counter; } refs; } users; };
@@ -161,7 +162,7 @@ static void emit(const void *data, int cpu, u32 size) {
     (void)data; (void)cpu; (void)size; emitted++;
 }
 ''' + "".join(function(source, name) for name in (
-            "mode_has_context", "trace_mode_latency", "func_is_free",
+            "session_mode", "mode_has_context", "trace_mode_latency", "func_is_free",
             "perfetto_packet_generation", "perfetto_retire_packet", "handle_entry_finish"))
         result = self.run_source(helpers, r'''
 struct sk_buff skb = {.head=10, .users.refs.counter=1};

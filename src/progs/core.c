@@ -420,9 +420,23 @@ static inline void handle_tiny_output(context_info_t *info)
 	EVENT_OUTPUT(info->ctx, e);
 }
 
+/* Startup selects one trace mode for the entire lifetime of this object. */
+#ifndef BPF_NO_GLOBAL_DATA
+const volatile u32 capture_trace_mode;
+#endif
+
+static __always_inline u32 session_mode(const bpf_args_t *args)
+{
+#ifdef BPF_NO_GLOBAL_DATA
+	return args->trace_mode;
+#else
+	return capture_trace_mode;
+#endif
+}
+
 static inline bool mode_has_context(bpf_args_t *args)
 {
-	return args->trace_mode & TRACE_MODE_BPF_CTX_MASK;
+	return session_mode(args) & TRACE_MODE_BPF_CTX_MASK;
 }
 
 static __always_inline u8 get_func_status(bpf_args_t *args, u16 func)
@@ -1086,7 +1100,7 @@ static inline int pre_handle_latency(context_info_t *info,
 
 static inline bool trace_mode_latency(bpf_args_t *args)
 {
-	return args->trace_mode & TRACE_MODE_LATENCY_MASK;
+	return session_mode(args) & TRACE_MODE_LATENCY_MASK;
 }
 
 /* return value:
@@ -2394,7 +2408,7 @@ DEFINE_KPROBE_INIT(tcp_ack_update_rtt, tcp_ack_update_rtt, 6,
 	if (first_rtt < info->args->first_rtt || last_rtt < info->args->last_rtt)
 		return -1;
 
-	if (info->args->trace_mode & TRACE_MODE_RTT_MASK &&
+	if (session_mode(info->args) & TRACE_MODE_RTT_MASK &&
 	    !info->args->has_filter) {
 		update_stats_log(first_rtt);
 		return 0;
@@ -2405,7 +2419,7 @@ DEFINE_KPROBE_INIT(tcp_ack_update_rtt, tcp_ack_update_rtt, 6,
 	if (handle_entry(info))
 		return -1;
 
-	if (info->args->trace_mode & TRACE_MODE_RTT_MASK) {
+	if (session_mode(info->args) & TRACE_MODE_RTT_MASK) {
 		update_stats_log(first_rtt);
 		return 0;
 	}
