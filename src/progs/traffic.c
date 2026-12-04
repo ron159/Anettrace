@@ -96,6 +96,7 @@ static __always_inline int traffic_fill_key(struct sock *sk, u8 protocol,
 
 	key->tgid = (u32)(pid_tgid >> 32);
 	key->tid = (u32)pid_tgid;
+	key->uid = uid;
 	key->protocol = protocol;
 	key->family = BPF_CORE_READ(common, skc_family);
 	if (expected_family && key->family != expected_family)
@@ -298,6 +299,7 @@ static __always_inline void traffic_account_process(const traffic_flow_key_t *fl
 	traffic_process_key_t key = {
 		.start_time_ns = flow->process_start_ns,
 		.tgid = flow->tgid,
+		.uid = flow->uid,
 	};
 	traffic_process_value_t zero = {
 		.counters.first_seen_ns = now_ns,

@@ -50,6 +50,7 @@ int main(int argc, char **argv) {
     }
     for (unsigned i = 0; i < 12; i++) {
         rows[i].pid = 4291 + i; rows[i].tid = 4300 + i;
+        rows[i].uid = i ? 4294967294U : 0;
         rows[i].flow_count = 4;
         strcpy(rows[i].comm, i ? "download-worker" : "curl\033[2J\007\n");
         strcpy(rows[i].protocol, "TCP");
@@ -249,6 +250,7 @@ class TrafficDisplayTests(unittest.TestCase):
         visible = self.assert_frame_fits(output, 44, 45)
         self.assertIn(b"16.0 MiB/s", visible)
         self.assertIn(b"5.00 GiB", visible)
+        self.assertIn(b"PID 4291 UID 0", visible)
         self.assertIn("活跃".encode(), visible)
         self.assertIn("未显示".encode(), visible)
         self.assertNotIn(b"\a", visible)
@@ -294,6 +296,11 @@ class TrafficDisplayTests(unittest.TestCase):
                 self.assertIn(b"5678", visible)
                 self.assertIn(b"5679", visible)
                 self.assertIn(b"1234", visible)
+                if columns < 110:
+                    self.assertIn(b"PID 1234 UID 4294967294", visible)
+                else:
+                    self.assertRegex(visible, rb"PID +TID +UID +THREAD")
+                    self.assertRegex(visible, rb"1234 +5678 +4294967294 +download-worker")
                 # Continuation lines must preserve every address byte and port.
                 joined = b"".join(visible.split())
                 self.assertIn(b"[2001:db8:1111:2222:3333:4444:5555:6666]:54321", joined)
@@ -375,7 +382,8 @@ class TrafficDisplayTests(unittest.TestCase):
                 os.write(master, b"h")
                 self.message(process, b"KEY h\n")
                 visible = self.assert_frame_fits(self.drain(master), columns, rows).decode()
-                for text in ("TID 5678", "历史: 最近 60 次采样", "2026-10-12 00:01:05",
+                for text in ("TID 5678", "PID 1234 UID 4294967294",
+                             "历史: 最近 60 次采样", "2026-10-12 00:01:05",
                              "h 返回", "q 退出", "1.00 KiB", "683 B/s"):
                     self.assertIn(text, visible)
                 self.assertNotIn("TID 5679", visible)

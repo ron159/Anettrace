@@ -227,10 +227,10 @@ static unsigned int traffic_row_lines(const struct traffic_display_row *row,
 				     bool flows, bool wide, bool spacing,
 				     unsigned int width)
 {
-	unsigned int lines = wide ? 1 : 3;
+	unsigned int lines = wide ? 1 : 4;
 
 	if (flows) {
-		lines = wide ? 1 : 4;
+		lines = wide ? 1 : (width < 44 ? 5 : 4);
 		lines += traffic_endpoint_lines(row->local, width);
 		lines += traffic_endpoint_lines(row->remote, width);
 	}
@@ -244,6 +244,7 @@ static void traffic_render_row(struct traffic_frame *frame,
 			       bool wide, bool spacing)
 {
 	char rx[32], tx[32], rx_total[32], tx_total[32], status[40];
+	bool status_with_timestamp = flows && (wide || frame->width >= 44);
 
 	traffic_format_bytes(row->rx_rate, true, rx, sizeof(rx));
 	traffic_format_bytes(row->tx_rate, true, tx, sizeof(tx));
@@ -263,26 +264,32 @@ static void traffic_render_row(struct traffic_frame *frame,
 		snprintf(status, sizeof(status), "活跃");
 	if (wide) {
 		if (flows) {
-			traffic_line(frame, NULL, "%-7u %-*.16s %-7u %-3.3s %*s %*s %11s %11s",
-				     row->tid, traffic_field_width(row->comm, 16), row->comm,
-				     row->pid, row->protocol,
+			traffic_line(frame, NULL, "%-7u %-7u %-10u %-*.16s %-3.3s %*s %*s %11s %11s",
+				     row->pid, row->tid, row->uid,
+				     traffic_field_width(row->comm, 16), row->comm, row->protocol,
 				     traffic_field_width(rx, 12), rx, traffic_field_width(tx, 12), tx,
 				     rx_total, tx_total);
 			traffic_render_endpoint(frame, "Local", row->local);
 			traffic_render_endpoint(frame, "Remote", row->remote);
 		} else {
-			traffic_line(frame, NULL, "%-7u %-*.16s %*s %*s %11s %11s %s",
-				     row->pid, traffic_field_width(row->comm, 16), row->comm,
+			traffic_line(frame, NULL, "%-7u %-10u %-*.16s %*s %*s %11s %11s %s",
+				     row->pid, row->uid, traffic_field_width(row->comm, 16), row->comm,
 				     traffic_field_width(rx, 12), rx, traffic_field_width(tx, 12), tx,
 				     rx_total, tx_total, status);
 		}
 	} else {
 		if (flows) {
 			traffic_line(frame, NULL, "TID %u %.16s", row->tid, row->comm);
-			traffic_line(frame, COLOR_MUTED, "PID %u %.7s | %s", row->pid,
-				     row->protocol, status);
+			if (status_with_timestamp)
+				traffic_line(frame, COLOR_MUTED, "PID %u UID %u %.7s",
+					     row->pid, row->uid, row->protocol);
+			else {
+				traffic_line(frame, COLOR_MUTED, "PID %u UID %u", row->pid, row->uid);
+				traffic_line(frame, COLOR_MUTED, "%.7s | %s", row->protocol, status);
+			}
 		} else {
-			traffic_line(frame, NULL, "%u %.16s | %s", row->pid, row->comm, status);
+			traffic_line(frame, NULL, "PID %u UID %u", row->pid, row->uid);
+			traffic_line(frame, COLOR_MUTED, "%.16s | %s", row->comm, status);
 		}
 		if (flows) {
 			traffic_render_endpoint(frame, "Local", row->local);
@@ -299,7 +306,7 @@ static void traffic_render_row(struct traffic_frame *frame,
 		}
 	}
 	traffic_line(frame, COLOR_MUTED, "最近 %s%s%s", row->last_seen,
-		     wide && flows ? " | " : "", wide && flows ? status : "");
+		     status_with_timestamp ? " | " : "", status_with_timestamp ? status : "");
 	if (spacing)
 		traffic_line(frame, NULL, "");
 }
@@ -437,12 +444,12 @@ void traffic_display_render(struct traffic_display *display,
 	spacing = !wide && frame.limit >= 30;
 	if (wide && snapshot->flows)
 		traffic_line(&frame, COLOR_MUTED,
-			     "%-7s %-16s %-7s %-3s     接收速率     发送速率    累计接收    累计发送",
-			     "TID", "THREAD", "PID", "P");
+			     "%-7s %-7s %-10s %-16s %-3s     接收速率     发送速率    累计接收    累计发送",
+			     "PID", "TID", "UID", "THREAD", "P");
 	else if (wide)
 		traffic_line(&frame, COLOR_MUTED,
-			     "%-7s %-16s     接收速率     发送速率    累计接收    累计发送 %s",
-			     "PID", "COMMAND", "状态");
+			     "%-7s %-10s %-16s     接收速率     发送速率    累计接收    累计发送 %s",
+			     "PID", "UID", "COMMAND", "状态");
 	else
 		traffic_line(&frame, COLOR_MUTED, "明细: 当前速率 | 累计量");
 	warning_lines = traffic_warning_lines(snapshot->warning, frame.width);

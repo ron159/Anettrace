@@ -46,6 +46,7 @@ static int traffic_inflight;
 static traffic_flow_value_t global_value;
 static bool fail_flow, fail_process, race_flow, race_process;
 static u64 now_ns = 100, current_pid_tgid = ((u64)10 << 32) | 11;
+static u32 current_uid = 1000;
 static u64 stats[TRAFFIC_STAT_MAX];
 struct task_struct {
     struct task_struct *group_leader;
@@ -66,7 +67,7 @@ static bool fields_exist=true, fail_leader, fail_start, fail_comm;
 static u64 bpf_ktime_get_ns(void) { return now_ns; }
 static u64 bpf_get_current_pid_tgid(void) { return current_pid_tgid; }
 static void *bpf_get_current_task(void) { return &task; }
-static u64 bpf_get_current_uid_gid(void) { return 1000; }
+static u64 bpf_get_current_uid_gid(void) { return ((u64)2000 << 32) | current_uid; }
 static void bpf_get_current_comm(void *dst,size_t size) { memcpy(dst,task.comm,size); }
 #define bpf_ntohs(value) ntohs(value)
 #define BPF_CORE_READ(src,field) ((src)->field)
@@ -392,16 +393,31 @@ struct inet_sock socket={.common={.skc_family=AF_INET,.skc_num=12345,
                                 .skc_dport=htons(443)}};
 traffic_flow_key_t tcp={},udp={},missing={};
 printf("%d ",traffic_fill_key((struct sock *)&socket,IPPROTO_TCP,0,&tcp));
-printf("%u %u %u %u %llu ",tcp.tgid,tcp.tid,tcp.lport,tcp.rport,
+printf("%u %u %u %u %u %llu ",tcp.tgid,tcp.tid,tcp.uid,tcp.lport,tcp.rport,
        (unsigned long long)tcp.process_start_ns);
+current_uid=0;
 printf("%d ",traffic_fill_key((struct sock *)&socket,IPPROTO_UDP,AF_INET,&udp));
-printf("%u %llu ",udp.flags,(unsigned long long)udp.process_start_ns);
+printf("%u %u %llu ",udp.uid,udp.flags,(unsigned long long)udp.process_start_ns);
 fail_start=true;
 printf("%d ",traffic_fill_key((struct sock *)&socket,IPPROTO_TCP,0,&missing));
 printf("%llu",(unsigned long long)missing.process_start_ns);
 ''')
-        self.assertEqual(result, ["0", "10", "11", "12345", "443", "1000",
-                                  "0", "1", "1000", "0", "0"])
+        self.assertEqual(result, ["0", "10", "11", "1000", "12345", "443", "1000",
+                                  "0", "0", "1", "1000", "0", "0"])
+
+    def test_traffic_with_distinct_uids_keeps_separate_flow_and_process_totals(self):
+        result = self.run_source(r'''
+traffic_flow_key_t flow={.tgid=10,.tid=11,.process_start_ns=1000,.uid=0};
+traffic_account(&flow,128,true);
+flow.uid=10187;
+traffic_account(&flow,256,true);
+printf("%llu ",(unsigned long long)global_value.tx_bytes);
+for (int i=0;i<2;i++)
+    printf("%u %llu %u %llu ",flows[i].key.uid,(unsigned long long)flows[i].value.tx_bytes,
+           processes[i].key.uid,(unsigned long long)processes[i].value.counters.tx_bytes);
+''')
+        self.assertEqual(result, ["384", "0", "128", "0", "128",
+                                  "10187", "256", "10187", "256"])
 
     def test_existing_protocol_thread_uid_and_family_filters_are_preserved(self):
         result = self.run_source(r'''
