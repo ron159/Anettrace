@@ -12,7 +12,7 @@ struct traffic_history_record;
 struct traffic_history;
 
 struct traffic_display_row {
-	uint32_t pid, tid, flow_count;
+	uint32_t pid, tid, uid, flow_count;
 	char comm[17], protocol[8], local[64], remote[64];
 	char last_seen[20];
 	uint64_t rx_bytes, tx_bytes;

@@ -147,13 +147,14 @@ def exercise(binary, protocol):
     observed_tcp = {}
     for line in lines:
         fields = line.split()
-        if len(fields) != 9 or fields[0] != str(os.getpid()) or fields[3] not in ("UDP", "TCP"):
+        if len(fields) != 10 or fields[0] != str(os.getpid()) or fields[4] not in ("UDP", "TCP"):
             continue
-        local, remote = fields[5:7]
+        assert fields[1:3] == [str(os.getpid()), str(os.getuid())], line
+        local, remote = fields[6:8]
         assert not local.startswith(("0.0.0.0:", "[::]:")), line
         assert not remote.startswith(("0.0.0.0:", "[::]:")), line
-        tx, rx = map(float, fields[7:9])
-        rows = observed if fields[3] == "UDP" else observed_tcp
+        tx, rx = map(float, fields[8:10])
+        rows = observed if fields[4] == "UDP" else observed_tcp
         old_tx, old_rx = rows.get((local, remote), (0, 0))
         rows[local, remote] = (max(tx, old_tx), max(rx, old_rx))
     for key, counters in expected.items():

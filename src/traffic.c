@@ -324,8 +324,8 @@ static void traffic_print_row(const struct traffic_row *row, int local_width,
 	traffic_format_endpoint(row, true, local, sizeof(local));
 	traffic_format_endpoint(row, false, remote, sizeof(remote));
 
-	printf("%-7u %-7u %-16.16s %-3s %-2d %-*s %-*s %10.2f %10.2f\n",
-	       row->key.tgid, row->key.tid, row->key.comm,
+	printf("%-7u %-7u %-10u %-16.16s %-3s %-2d %-*s %-*s %10.2f %10.2f\n",
+	       row->key.tgid, row->key.tid, row->key.uid, row->key.comm,
 	       traffic_protocol_name(row->key.protocol), af, local_width, local,
 	       remote_width, remote,
 	       row->value.tx_bytes / 1024.0, row->value.rx_bytes / 1024.0);
@@ -363,8 +363,8 @@ static int traffic_print_snapshot(struct traffic *skel, trace_args_t *args,
 	       trace_ctx.bpf_args.pkt.l4_proto ?
 	       traffic_protocol_name(trace_ctx.bpf_args.pkt.l4_proto) :
 	       "TCP/UDP");
-	printf("%-7s %-7s %-16s %-3s %-2s %-*s %-*s %10s %10s\n",
-	       "PID", "TID", "COMM", "P", "AF", local_width,
+	printf("%-7s %-7s %-10s %-16s %-3s %-2s %-*s %-*s %10s %10s\n",
+	       "PID", "TID", "UID", "COMM", "P", "AF", local_width,
 	       "LADDR:PORT", remote_width, "RADDR:PORT", "APP_TX_KB",
 	       "APP_RX_KB");
 	for (i = 0; i < count; i++)
@@ -503,6 +503,7 @@ static void traffic_sample_display(struct traffic_session *session, u64 now_ns)
 		struct traffic_row *current = &session->rows[i], *previous;
 		struct traffic_process_row process_key = {
 			.key = {.tgid = current->key.tgid,
+				.uid = current->key.uid,
 				.start_time_ns = current->key.process_start_ns},
 		}, *process;
 		struct traffic_display_row *row;
@@ -519,6 +520,7 @@ static void traffic_sample_display(struct traffic_session *session, u64 now_ns)
 		memset(row, 0, sizeof(*row));
 		row->pid = current->key.tgid;
 		row->tid = current->key.tid;
+		row->uid = current->key.uid;
 		snprintf(row->comm, sizeof(row->comm), "%.16s", current->key.comm);
 		snprintf(row->protocol, sizeof(row->protocol), "%s",
 			traffic_protocol_name(current->key.protocol));
@@ -541,6 +543,7 @@ static void traffic_sample_display(struct traffic_session *session, u64 now_ns)
 		row = &session->process_display_rows[session->process_display_count++];
 		memset(row, 0, sizeof(*row));
 		row->pid = current->key.tgid;
+		row->uid = current->key.uid;
 		row->flow_count = session->process_flow_counts[i];
 		snprintf(row->comm, sizeof(row->comm), "%.16s", current->value.comm);
 		traffic_display_counters(row, value,

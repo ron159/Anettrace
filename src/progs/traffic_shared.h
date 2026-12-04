@@ -35,6 +35,7 @@ typedef union {
 typedef struct {
 	u32 tgid;
 	u32 tid;
+	u32 uid;
 	u16 family;
 	u16 lport;
 	u16 rport;
@@ -43,6 +44,7 @@ typedef struct {
 	traffic_addr_t laddr;
 	traffic_addr_t raddr;
 	char comm[TRAFFIC_COMM_LEN];
+	u32 pad;
 	u64 process_start_ns;
 } traffic_flow_key_t;
 
@@ -56,7 +58,7 @@ typedef struct {
 typedef struct {
 	u64 start_time_ns;
 	u32 tgid;
-	u32 pad;
+	u32 uid;
 } traffic_process_key_t;
 
 typedef struct {

@@ -131,6 +131,7 @@ def socket_counters_and_controls(binary):
             # --pid selects the main TID: the reply thread is deliberately excluded.
             terminal.until(lambda: re.search(r"累计接收\s+1\.00 MiB", terminal.frame))
             terminal.until(lambda: f"TID {os.getpid()} traffic-main" in terminal.frame
+                           and f"PID {os.getpid()} UID {os.getuid()}" in terminal.frame
                            and f"127.0.0.1:{server.getsockname()[1]}" in terminal.frame)
             terminal.until(lambda: re.search(r"RX\s+0 B/s", terminal.frame)
                            and re.search(r"累计接收\s+1\.00 MiB", terminal.frame))
@@ -139,6 +140,7 @@ def socket_counters_and_controls(binary):
             terminal.until(lambda: "THREAD VIEW" in terminal.frame and remote in terminal.frame)
             terminal.key("p")
             terminal.until(lambda: "PROCESS VIEW" in terminal.frame
+                           and f"PID {os.getpid()} UID {os.getuid()}" in terminal.frame
                            and re.search(r"累计发送\s+64 B", terminal.frame))
         terminal.key("q")
         terminal.finish()
@@ -233,6 +235,7 @@ def legacy_and_dumb_terminals(binary):
             assert termios.tcgetattr(terminal.slave) == terminal.original
             terminal.finish()
             assert terminal.text.count("cumulative application payload per flow") == 2
+            assert re.search(r"PID\s+TID\s+UID\s+COMM", terminal.text), terminal.text
             assert "APP_TX_KB" in terminal.text and "LADDR:PORT" in terminal.text
         finally:
             terminal.close()
@@ -242,6 +245,7 @@ def legacy_and_dumb_terminals(binary):
         env={**os.environ, "TERM": "xterm-256color"},
     )
     assert result.returncode == 0, result.stderr
+    assert re.search(r"PID\s+TID\s+UID\s+COMM", result.stdout), result.stdout
     assert "APP_RX_KB" in result.stdout and "ANETTRACE / TRAFFIC LAB" not in result.stdout
     assert "\x1b[?1049" not in result.stdout
     print("traffic terminal: legacy default, dumb terminal and redirected UI fallback PASS")
