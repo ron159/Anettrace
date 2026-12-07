@@ -160,3 +160,86 @@ static inline int handle_exit(struct pt_regs *ctx, int func)
 	EVENT_OUTPUT(ctx, event);
 	return 0;
 }
+
+#ifndef NO_BTF
+static u64 (*const _nt_get_attach_cookie)(void *ctx) =
+	(void *)BPF_FUNC_get_attach_cookie;
+
+static __always_inline void *pt_regs_arg_by_idx(struct pt_regs *ctx, u8 idx)
+{
+	unsigned long val = 0;
+
+	/* Keep each ctx load at a constant offset and converge verifier states. */
+	if (idx == 1) {
+		val = PT_REGS_PARM1(ctx);
+		asm volatile("" : "+r"(val));
+	} else if (idx == 2) {
+		val = PT_REGS_PARM2(ctx);
+		asm volatile("" : "+r"(val));
+	} else if (idx == 3) {
+		val = PT_REGS_PARM3(ctx);
+		asm volatile("" : "+r"(val));
+	} else if (idx == 4) {
+		val = PT_REGS_PARM4(ctx);
+		asm volatile("" : "+r"(val));
+	} else if (idx == 5) {
+		val = PT_REGS_PARM5(ctx);
+		asm volatile("" : "+r"(val));
+	} else {
+		asm volatile("" : "+r"(val));
+	}
+	return (void *)val;
+}
+
+SEC("kprobe")
+int __trace_kprobe_shared(struct pt_regs *ctx)
+{
+	u64 cookie = _nt_get_attach_cookie(ctx);
+	u16 func = KPROBE_COOKIE_FUNC(cookie);
+	u8 skb_idx = KPROBE_COOKIE_SKB_IDX(cookie);
+	u8 sk_idx = KPROBE_COOKIE_SK_IDX(cookie);
+	context_info_t info = {
+		.func = func,
+		.ctx = ctx,
+		.args = (void *)CONFIG(),
+		.skb = pt_regs_arg_by_idx(ctx, skb_idx),
+		.sk = pt_regs_arg_by_idx(ctx, sk_idx),
+	};
+
+	prepare_function_io_args(&info, func);
+	perfetto_record_submission(&info, func);
+	if (pre_handle_entry(&info, func))
+		return 0;
+	handle_entry_finish(&info, default_handle_entry(&info));
+	return 0;
+}
+
+SEC("kprobe")
+int __trace_kprobe_sk_shared(struct pt_regs *ctx)
+{
+	u64 cookie = _nt_get_attach_cookie(ctx);
+	u16 func = KPROBE_COOKIE_FUNC(cookie);
+	u8 sk_idx = KPROBE_COOKIE_SK_IDX(cookie);
+	context_info_t info = {
+		.func = func,
+		.ctx = ctx,
+		.args = (void *)CONFIG(),
+		.skb = NULL,
+		.sk = pt_regs_arg_by_idx(ctx, sk_idx),
+	};
+
+	prepare_function_io_args(&info, func);
+	if (pre_handle_entry(&info, func))
+		return 0;
+	handle_entry_finish(&info, default_handle_entry(&info));
+	return 0;
+}
+
+SEC("kretprobe")
+int __trace_kretprobe_shared(struct pt_regs *ctx)
+{
+	u16 func = KPROBE_COOKIE_FUNC(_nt_get_attach_cookie(ctx));
+
+	return handle_exit(ctx, func);
+}
+#endif

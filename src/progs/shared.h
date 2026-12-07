@@ -405,6 +405,15 @@ typedef struct {
 #define TRACE_NAME(name)	MACRO_CONCAT(TRACE_PREFIX, name)
 #define TRACE_RET_NAME(name)	MACRO_CONCAT(TRACE_RET_PREFIX, name)
 
+/* Pack default kprobe metadata into the 64-bit attach cookie so multiple
+ * kprobes can share a single verified BPF program on Linux 5.15+. */
+#define KPROBE_COOKIE_ENCODE(func, skb_idx, sk_idx) \
+	(((u64)(u16)(func)) | (((u64)((skb_idx) & 0xf)) << 16) | \
+	 (((u64)((sk_idx) & 0xf)) << 20))
+#define KPROBE_COOKIE_FUNC(cookie)	((u16)((cookie) & 0xffff))
+#define KPROBE_COOKIE_SKB_IDX(cookie)	((u8)(((cookie) >> 16) & 0xf))
+#define KPROBE_COOKIE_SK_IDX(cookie)	((u8)(((cookie) >> 20) & 0xf))
+
 #if defined(__F_NO_SK_FLAGS_OFFSET) && defined(__F_SK_PRPTOCOL_LEGACY)
 #define __F_DISABLE_SOCK
 #endif

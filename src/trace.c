@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 
 #include <arpa/inet.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <list.h>
 #include <errno.h>
@@ -29,6 +30,7 @@ trace_ops_t *trace_ops_all[] = { &tracing_ops, &probe_ops };
 
 static struct timespec startup_start;
 static bool startup_wait_sample;
+static pthread_mutex_t startup_mark_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void trace_startup_mark(const char *stage)
 {
@@ -37,11 +39,13 @@ void trace_startup_mark(const char *stage)
 
 	if (log_level < 2 || clock_gettime(CLOCK_MONOTONIC, &now))
 		return;
+	pthread_mutex_lock(&startup_mark_lock);
 	if (!startup_start.tv_sec && !startup_start.tv_nsec)
 		startup_start = now;
 	elapsed_ms = (now.tv_sec - startup_start.tv_sec) * 1000.0 +
 		     (now.tv_nsec - startup_start.tv_nsec) / 1000000.0;
 	pr_debug("trace startup: stage=%s elapsed_ms=%.3f\n", stage, elapsed_ms);
+	pthread_mutex_unlock(&startup_mark_lock);
 }
 
 static bool trace_name_matches(const trace_t *trace, const char *name)
@@ -1208,6 +1212,104 @@ static int trace_validate_wakeup_required(void)
 	return 0;
 }
 
+static bool sym_deferred;
+static const char *sym_deferred_functions[TRACE_MAX];
+static size_t sym_deferred_count;
+
+static bool trace_has_feat_probe(void)
+{
+	trace_t *trace;
+
+	trace_for_each(trace) {
+		if (trace->probe && trace_is_usable(trace))
+			return true;
+	}
+	return false;
+}
+
+static int trace_defer_symbols(void)
+{
+	const char *tracing_path = get_tracing_path();
+	char name[256];
+	trace_t *trace;
+
+	if (!tracing_path)
+		return -ENOENT;
+
+	if ((1 << trace_ctx.mode) & TRACE_MODE_BPF_CTX_MASK)
+		trace_group_enable("life", 1);
+
+	trace_exec_cond();
+	trace_for_each(trace) {
+		if (trace_is_invalid(trace) || !trace_is_enable(trace) ||
+		    trace_is_func(trace))
+			continue;
+		snprintf(name, sizeof(name), "%s/events/%s",
+			 tracing_path, trace->tp);
+		if (!file_exist(name))
+			trace_set_invalid_reason(trace, "tp not found");
+	}
+
+	trace_prepare_status();
+	if (trace_ctx.ops->prepare_traces)
+		trace_ctx.ops->prepare_traces();
+
+	sym_deferred_count = 0;
+	trace_for_each(trace) {
+		if (trace_is_enable(trace) && !trace_is_invalid(trace) &&
+		    trace_is_func(trace))
+			sym_deferred_functions[sym_deferred_count++] = trace->name;
+	}
+
+	sym_deferred = true;
+	return 0;
+}
+
+int trace_finalize_symbols(void)
+{
+	trace_t *trace;
+	int err = 0;
+
+	if (!sym_deferred)
+		return 0;
+
+	trace_startup_mark("symbols_begin");
+	pr_debug("begin to resolve kernel symbol...\n");
+	if (sym_deferred_count)
+		sym_prepare_name_index(sym_deferred_functions, sym_deferred_count);
+
+	trace_startup_mark("symbols_query_begin");
+	trace_for_each(trace) {
+		if (trace_is_invalid(trace) || !trace_is_enable(trace) ||
+		    !trace_is_func(trace))
+			continue;
+		err = trace_resolve_symbol(trace);
+		if (err)
+			break;
+	}
+	sym_release_name_index();
+	trace_startup_mark("symbols_query_end");
+	trace_startup_mark("symbols_end");
+	sym_deferred = false;
+	if (err)
+		return err;
+
+	pr_debug("finished to resolve kernel symbol\n");
+	trace_prepare_backup();
+	if (trace_validate_connect_required() || trace_validate_wakeup_required())
+		return -ENOTSUP;
+	trace_print_enabled();
+	return 0;
+}
+
+void trace_cancel_async_symbols(void)
+{
+	if (sym_deferred) {
+		sym_release_name_index();
+		sym_deferred = false;
+	}
+}
+
 int trace_prepare()
 {
 	int err, i = 0;
@@ -1247,6 +1349,15 @@ int trace_prepare()
 		pr_err("no ops found!\n");
 		err = -EINVAL;
 		goto err;
+	}
+
+	if (trace_ctx.ops == &probe_ops && !trace_ctx.args.show_traces &&
+	    geteuid() == 0 && !trace_has_feat_probe()) {
+		err = trace_defer_symbols();
+		if (err)
+			goto err;
+		trace_startup_mark("prepare_end");
+		return 0;
 	}
 
 	err = trace_prepare_traces();
@@ -1386,11 +1497,68 @@ static void trace_prepare_ops()
 	}
 }
 
+struct bpf_load_async_state {
+	int load_err;
+	int tp_err;
+};
+
+static void *bpf_load_async_worker(void *arg)
+{
+	struct bpf_load_async_state *state = arg;
+
+	trace_startup_mark("load_begin");
+	state->load_err = trace_bpf_load();
+	if (!state->load_err) {
+		trace_startup_mark("load_end");
+		state->tp_err = probe_attach_tracepoints();
+	}
+	return NULL;
+}
+
 int trace_bpf_load_and_attach()
 {
-	trace_startup_mark("load_begin");
-	if (trace_bpf_load())
+	/* Overlap BPF load + tracepoint attach (background thread) with the
+	 * heavier /proc/kallsyms scan (main thread on fast core), strictly
+	 * after any fork() in trace_capture_start(). */
+	if (sym_deferred && trace_ctx.ops == &probe_ops &&
+	    probe_supports_shared_kprobe()) {
+		struct bpf_load_async_state state = {};
+		pthread_t load_thread;
+		bool threaded;
+		int sym_err;
+
+		threaded = pthread_create(&load_thread, NULL,
+					  bpf_load_async_worker, &state) == 0;
+		sym_err = trace_finalize_symbols();
+		if (threaded)
+			pthread_join(load_thread, NULL);
+		else
+			bpf_load_async_worker(&state);
+		if (state.load_err)
+			goto err;
+		if (state.tp_err || sym_err) {
+			trace_ctx.ops->trace_close();
+			goto err;
+		}
+		pr_debug("begin to attach eBPF program...\n");
+		if (trace_ctx.ops->trace_attach()) {
+			trace_ctx.ops->trace_close();
+			goto err;
+		}
+		trace_startup_mark("attach_end");
+		pr_debug("eBPF program attached successfully\n");
+		trace_prepare_ops();
+		return 0;
+	}
+
+	if (sym_deferred && trace_finalize_symbols())
 		goto err;
+
+	trace_startup_mark("load_begin");
+	if (trace_bpf_load()) {
+		trace_cancel_async_symbols();
+		goto err;
+	}
 	trace_startup_mark("load_end");
 
 	pr_debug("begin to attach eBPF program...\n");

@@ -92,3 +92,18 @@ IPv4 设备就绪中位数缩短了 31.3 ms，IPv6 缩短了 3.4 ms。两版单�
 24 条正式 trace 均选择相同的 46 个探针目标，采集和导出队列丢失计数均为零。逐一核对了 48 个 TCP/UDP 负载流的 PID、UID、端口、Socket 创建与销毁、系统调用及双向报文关联。每流每方向均为 768 字节。两版的系统 trace 均有 Perfetto `systrace_parse_failure` 记录。本轮覆盖 Linux 6.6 上的短时回环负载，Linux 5.10、5.15 和持续 WLAN 流量仍待实测。
 
 最终二进制在关闭 `--debug` 时也能采集 TCP 和 UDP，`--basic --trace ip_output` 对测试端口命中 20 次。单独测试 `--monitor --trace tcp_v4_rcv` 时，该设备在 fexit 程序加载阶段报错。同工具链编译的 v0.8.19 和优化版均报告 `invalid bpf_context access off=82 size=1`，官方 v0.8.19 二进制也在就绪前失败。
+
+## v0.8.22 共享探针与启动并行实测
+
+在 PKC130（`6.6.118-android15-8`）上，使用同一套 Android NDK 27.3（Clang 18.0.4 + libbpf 1.6.2）分别编译 v0.8.21 基线与 v0.8.22 候选版进行交替 A/B 复测。候选版启用 `bpf_get_attach_cookie` 共享默认 kprobe/kretprobe、消除 `__trace_kfree_skb` 进入 `handle_entry` 前的状态分叉、按模式裁剪闲置 BPF Map，并在 Perfetto 启动后并行执行 `/proc/kallsyms` 扫描与 BPF 加载。
+
+IPv4 预热 1 对后正式交替 6 对，IPv6 预热 1 对后正式交替 3 对，单轮采集 3 秒。下表为正式轮次中位数：
+
+| 负载 | 设备就绪 `prepare_to_ready`，基线 → 优化版 | 主机收到就绪日志，基线 → 优化版 | `program_load`，基线 → 优化版 |
+| --- | ---: | ---: | ---: |
+| IPv4 | 3,359.6 → 1,348.8 ms（2.49x） | 3,468.3 → 1,476.3 ms（2.35x） | 2,180.6 → 216.4 ms（10.08x） |
+| IPv6 | 3,391.4 → 1,373.7 ms（2.47x） | 3,503.6 → 1,476.1 ms（2.37x） | 2,179.2 → 229.1 ms（9.51x） |
+
+同设备补充对照中，`--perfetto-events` 就绪耗时从 3,275.6 ms 降至 1,037.4 ms（3.16x），`--capture-trace --trace-detail` 从 9,398.5 ms 降至 1,985.8 ms（4.73x），`--drop` 跳过无用符号读取并在 87.3 ms 就绪。候选版 `--verifier-stats` 共加载 12 个程序（基线 54 个），verifier 处理总指令数从 1,323,149 降至 142,709（`__trace_kfree_skb` 从 123.8 ms 降至 57.9 ms）。
+
+18 条正式 IPv4/IPv6 trace 均选择相同的 46 个探针目标，采集和导出队列丢失计数均为零；Perfetto SQL 核验全部 TCP/UDP 负载流双向均为 768 字节，Socket 与系统调用链路完整。
