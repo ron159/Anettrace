@@ -13,6 +13,67 @@ const char *kprobe_type = "/sys/bus/event_source/devices/kprobe/type";
 struct list_head cpus[MAX_CPU_COUNT];
 trace_ops_t probe_ops;
 static struct kprobe *skel;
+static bool use_shared_kprobe;
+static int shared_kprobe_support = -1;
+static bool tracepoints_attached;
+static struct bpf_link **probe_links;
+static size_t probe_link_count;
+static size_t probe_link_cap;
+
+static void probe_track_link(struct bpf_link *link)
+{
+	struct bpf_link **grown;
+	size_t next_cap;
+
+	if (!link)
+		return;
+	if (probe_link_count == probe_link_cap) {
+		next_cap = probe_link_cap ? probe_link_cap * 2 : 64;
+		grown = realloc(probe_links, next_cap * sizeof(*probe_links));
+		if (!grown)
+			return;
+		probe_links = grown;
+		probe_link_cap = next_cap;
+	}
+	probe_links[probe_link_count++] = link;
+}
+
+static void probe_destroy_links(void)
+{
+	size_t i;
+
+	for (i = 0; i < probe_link_count; i++)
+		bpf_link__destroy(probe_links[i]);
+	free(probe_links);
+	probe_links = NULL;
+	probe_link_count = 0;
+	probe_link_cap = 0;
+	tracepoints_attached = false;
+}
+
+bool probe_supports_shared_kprobe(void)
+{
+#ifndef NO_BTF
+	if (shared_kprobe_support < 0) {
+		shared_kprobe_support = file_exist(kprobe_type) &&
+			libbpf_probe_bpf_helper(BPF_PROG_TYPE_KPROBE,
+						BPF_FUNC_get_attach_cookie,
+						NULL) == 1;
+	}
+	return shared_kprobe_support > 0;
+#else
+	return false;
+#endif
+}
+
+#ifndef NO_BTF
+static bool probe_trace_uses_shared(const trace_t *trace)
+{
+	return use_shared_kprobe && trace->type == TRACE_FUNCTION &&
+	       !trace->custom && (trace->skb || trace->sk) &&
+	       trace->skb <= 5 && trace->sk <= 5;
+}
+#endif
 
 static bool probe_wakeup_required(trace_t *trace)
 {
@@ -53,6 +114,7 @@ static int probe_trace_attach_manual(trace_t *trace, char *prog_name,
 				trace->tp, strerror(-err), err);
 			return err;
 		}
+		probe_track_link(link);
 		pr_verb("manually attach tracepoint %s success\n", trace->tp);
 		return 0;
 	}
@@ -62,6 +124,8 @@ again:
 	if (!legacy) {
 		link = bpf_program__attach_kprobe(prog, retprobe, trace->name);
 		err = libbpf_get_error(link);
+		if (!err)
+			probe_track_link(link);
 	}
 	else
 		err = compat_bpf_attach_kprobe(bpf_program__fd(prog),
@@ -84,12 +148,132 @@ again:
 	return 0;
 }
 
+int probe_attach_tracepoints(void)
+{
+	trace_t *trace;
+
+	if (tracepoints_attached)
+		return 0;
+	trace_for_each(trace) {
+		int err;
+
+		if (!trace_is_usable(trace) || trace_is_func(trace))
+			continue;
+		err = probe_trace_attach_manual(trace, trace->prog, false);
+		if (err && ((trace_ctx.args.connect_diagnostics &&
+			     trace->connect_required) || probe_wakeup_required(trace)))
+			return err;
+	}
+	tracepoints_attached = true;
+	return 0;
+}
+
+#ifndef NO_BTF
+static int probe_attach_kprobe_one(trace_t *trace, struct bpf_program *prog,
+				   const char *prog_name, u64 cookie,
+				   bool retprobe, bool shared)
+{
+	DECLARE_LIBBPF_OPTS(bpf_kprobe_opts, opts,
+		.retprobe = retprobe,
+		.bpf_cookie = cookie,
+	);
+	struct bpf_link *link;
+	int err;
+
+	link = bpf_program__attach_kprobe_opts(prog, trace->name, &opts);
+	err = libbpf_get_error(link);
+	if (!err) {
+		probe_track_link(link);
+		pr_verb("attach prog %s func %s success\n", prog_name, trace->name);
+		return 0;
+	}
+	if (!shared) {
+		pr_verb("retring to attach in legacy mode, prog=%s, func=%s\n",
+			prog_name, trace->name);
+		err = compat_bpf_attach_kprobe(bpf_program__fd(prog),
+					       trace->name, retprobe);
+		if (!err)
+			return 0;
+	}
+	pr_err("failed to attach program prog=%s, func=%s (%d)\n",
+	       prog_name, trace->name, err);
+	return err;
+}
+
+static int probe_trace_attach_shared(void)
+{
+	char kret_name[128];
+	trace_t *trace;
+	int err;
+
+	err = probe_attach_tracepoints();
+	if (err)
+		return err;
+
+	err = trace_finalize_symbols();
+	if (err)
+		return err;
+	bpf_set_config(skel, bss, trace_ctx.bpf_args);
+
+	trace_startup_mark("attach_begin");
+	trace_for_each(trace) {
+		struct bpf_program *prog;
+		bool shared;
+
+		if (!trace_is_usable(trace) || !trace_is_func(trace))
+			continue;
+		shared = probe_trace_uses_shared(trace);
+		if (!trace_is_retonly(trace)) {
+			prog = shared ?
+			       (trace->skb ? skel->progs.__trace_kprobe_shared :
+					     skel->progs.__trace_kprobe_sk_shared) :
+			       bpf_pbn(skel->obj, trace->prog);
+			if (prog) {
+				err = probe_attach_kprobe_one(
+					trace, prog, trace->prog,
+					shared ? KPROBE_COOKIE_ENCODE(
+						trace->index, trace->skb, trace->sk) : 0,
+					false, shared);
+				if (err && ((trace_ctx.args.connect_diagnostics &&
+					     trace->connect_required) ||
+					    probe_wakeup_required(trace)))
+					return err;
+			}
+		}
+		if (!trace_is_ret(trace))
+			continue;
+		if (shared) {
+			prog = skel->progs.__trace_kretprobe_shared;
+		} else {
+			snprintf(kret_name, sizeof(kret_name), "ret%s", trace->prog);
+			prog = bpf_pbn(skel->obj, kret_name);
+		}
+		if (prog) {
+			err = probe_attach_kprobe_one(
+				trace, prog, trace->prog,
+				shared ? KPROBE_COOKIE_ENCODE(trace->index, 0, 0) : 0,
+				true, shared);
+			if (err && trace_ctx.args.connect_diagnostics &&
+			    trace->connect_required)
+				return err;
+		}
+	}
+	return 0;
+}
+#endif
+
 static int probe_trace_attach()
 {
 	bool auto_attach = false;
 	char kret_name[128];
 	trace_t *trace;
 
+#ifndef NO_BTF
+	if (use_shared_kprobe)
+		return probe_trace_attach_shared();
+#endif
+
+	trace_startup_mark("attach_begin");
 again:
 	trace_for_each(trace) {
 		int err;
@@ -147,6 +331,35 @@ static void probe_check_monitor()
 	}
 }
 
+static void probe_prune_unused_maps(void)
+{
+	/* set the max entries of perf event map to current cpu count */
+	bpf_map__set_max_entries(skel->maps.m_event, get_nprocs_conf());
+	if (!trace_ctx.bpf_args.wakeup_chain)
+		bpf_map__set_max_entries(skel->maps.m_network_wakeups, 1);
+	if (!trace_ctx.bpf_args.connect_diagnostics) {
+		bpf_map__set_max_entries(skel->maps.m_connect_pending, 1);
+		bpf_map__set_max_entries(skel->maps.m_connect_fd, 1);
+		bpf_map__set_max_entries(skel->maps.m_connect_getsockopt, 1);
+		bpf_map__set_max_entries(skel->maps.m_connect_socket, 1);
+	}
+	if (!trace_ctx.bpf_args.perfetto) {
+		bpf_map__set_max_entries(skel->maps.m_perfetto_socket_owner, 1);
+		bpf_map__set_max_entries(skel->maps.m_perfetto_socket_generation, 1);
+		bpf_map__set_max_entries(skel->maps.m_perfetto_flow_owner, 1);
+		bpf_map__set_max_entries(skel->maps.m_network_syscalls, 1);
+		bpf_map__set_max_entries(skel->maps.m_perfetto_packets, 1);
+		bpf_map__set_max_entries(skel->maps.m_perfetto_io, 1);
+		bpf_map__set_max_entries(skel->maps.m_socket_create_start, 1);
+	}
+#ifdef __F_STACK_TRACE
+	if (!trace_ctx.bpf_args.stack)
+		bpf_map__set_max_entries(skel->maps.m_stack, 1);
+#endif
+	if (!(trace_ctx.mode_mask & TRACE_MODE_BPF_CTX_MASK))
+		bpf_map__set_max_entries(skel->maps.m_matched, 1);
+}
+
 static int probe_trace_load()
 {
 	DECLARE_LIBBPF_OPTS(bpf_object_open_opts, opts,
@@ -154,6 +367,7 @@ static int probe_trace_load()
 	);
 	int i = 0, load_err;
 
+	use_shared_kprobe = false;
 	trace_startup_mark("skel_open_begin");
 	skel = kprobe__open_opts(&opts);
 	if (!skel) {
@@ -163,21 +377,66 @@ static int probe_trace_load()
 	trace_startup_mark("skel_open_end");
 	pr_debug("eBPF is opened successfully\n");
 
-	/* set the max entries of perf event map to current cpu count */
-	bpf_map__set_max_entries(skel->maps.m_event, get_nprocs_conf());
-	if (!trace_ctx.bpf_args.wakeup_chain)
-		bpf_map__set_max_entries(skel->maps.m_network_wakeups, 1);
-#ifndef BPF_NO_GLOBAL_DATA
+	probe_prune_unused_maps();
 	trace_startup_mark("helper_probe_begin");
+#ifndef BPF_NO_GLOBAL_DATA
 	skel->rodata->bpf_func_exist[BPF_LOCAL_FUNC_jiffies64] =
 		libbpf_probe_bpf_helper(BPF_PROG_TYPE_KPROBE, BPF_FUNC_jiffies64, NULL) == 1;
-	trace_startup_mark("helper_probe_end");
 	skel->rodata->capture_trace_mode = trace_ctx.bpf_args.trace_mode;
 #endif
+#ifndef NO_BTF
+	use_shared_kprobe = probe_supports_shared_kprobe();
+	bpf_program__set_autoattach(skel->progs.__trace_kprobe_shared, false);
+	bpf_program__set_autoattach(skel->progs.__trace_kprobe_sk_shared, false);
+	bpf_program__set_autoattach(skel->progs.__trace_kretprobe_shared, false);
+#endif
+	trace_startup_mark("helper_probe_end");
+
+	if (!use_shared_kprobe) {
+		load_err = trace_finalize_symbols();
+		if (load_err)
+			goto err;
+	}
 
 	trace_ctx.obj = skel->obj;
 	trace_startup_mark("autoload_begin");
 	load_err = trace_pre_load();
+#ifndef NO_BTF
+	if (!load_err) {
+		bool need_skb = false, need_sk = false, need_ret = false;
+
+		if (use_shared_kprobe) {
+			struct bpf_program *prog;
+			char kret_name[128];
+			trace_t *trace;
+
+			trace_for_each(trace) {
+				if (!probe_trace_uses_shared(trace))
+					continue;
+				prog = bpf_pbn(skel->obj, trace->prog);
+				if (prog)
+					bpf_program__set_autoload(prog, false);
+				snprintf(kret_name, sizeof(kret_name), "ret%s", trace->prog);
+				prog = bpf_pbn(skel->obj, kret_name);
+				if (prog)
+					bpf_program__set_autoload(prog, false);
+				if (!trace_is_usable(trace))
+					continue;
+				if (!trace_is_retonly(trace)) {
+					if (trace->skb)
+						need_skb = true;
+					else
+						need_sk = true;
+				}
+				if (trace_is_ret(trace))
+					need_ret = true;
+			}
+		}
+		bpf_program__set_autoload(skel->progs.__trace_kprobe_shared, need_skb);
+		bpf_program__set_autoload(skel->progs.__trace_kprobe_sk_shared, need_sk);
+		bpf_program__set_autoload(skel->progs.__trace_kretprobe_shared, need_ret);
+	}
+#endif
 	if (!load_err) {
 		trace_startup_mark("autoload_end");
 		load_err = trace_load_skeleton(skel->skeleton, trace_ctx.args.verifier_stats);
@@ -242,6 +501,8 @@ static void probe_trace_feat_probe()
 
 void probe_trace_close()
 {
+	trace_cancel_async_symbols();
+	probe_destroy_links();
 	if (skel)
 		kprobe__destroy(skel);
 	skel = NULL;

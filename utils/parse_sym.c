@@ -14,7 +14,7 @@ struct loc_result *loc_list;
 
 static int sym_init_data()
 {
-	size_t size = 1024 * 1024 * 4; // begin with 4M
+	size_t size = 1024 * 1024 * 32; // avoid repeated realloc+memcpy on large kallsyms
 	char *cur, *tmp;
 	size_t count;
 	FILE *f;
@@ -28,6 +28,7 @@ static int sym_init_data()
 		pr_err("/proc/kallsyms is not founded!\n");
 		exit(-1);
 	}
+	setvbuf(f, NULL, _IOFBF, 256 * 1024);
 
 	proc_syms = malloc(size + 1);
 	cur = proc_syms;

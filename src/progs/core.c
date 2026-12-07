@@ -441,10 +441,14 @@ static inline bool mode_has_context(bpf_args_t *args)
 
 static __always_inline u8 get_func_status(bpf_args_t *args, u16 func)
 {
-	if (func >= TRACE_MAX)
+	u32 idx = func;
+
+	/* Keep the bounds check and array index on the same verifier register. */
+	asm volatile("" : "+r"(idx));
+	if (idx >= TRACE_MAX)
 		return 0;
 
-	return args->trace_status[func];
+	return args->trace_status[idx];
 }
 
 static inline bool func_is_free(u8 status)
@@ -1466,19 +1470,11 @@ DEFINE_TP(kfree_skb, skb, kfree_skb, 0, 8)
 	storage = bpf_map_lookup_elem(&m_drop_scratch, &scratch_key);
 	if (!storage)
 		return -1;
+	__builtin_memset(storage, 0, sizeof(*storage));
 	info->e = (void *)storage;
-	if (info->args->detail) {
-		__builtin_memset(storage, 0, sizeof(*storage));
-		e = (void *)storage +
-			offsetof(detail_drop_event_t, __event_filed);
-		event_size = sizeof(*storage);
-	} else {
-		drop_event_t *compact = (void *)storage;
-
-		__builtin_memset(compact, 0, sizeof(*compact));
-		e = (void *)compact + offsetof(drop_event_t, __event_filed);
-		event_size = sizeof(*compact);
-	}
+	err = handle_entry(info);
+	if (err)
+		return err;
 
 	if (bpf_core_type_exists(enum skb_drop_reason)) {
 		if (bpf_core_field_exists(struct trace_event_raw_kfree_skb, rx_sk))
@@ -1490,12 +1486,18 @@ DEFINE_TP(kfree_skb, skb, kfree_skb, 0, 8)
 		reason = _(*(int *)info_tp_args(info, 28, 0));
 	}
 
+	if (info->args->detail) {
+		e = (void *)storage +
+			offsetof(detail_drop_event_t, __event_filed);
+		event_size = sizeof(*storage);
+	} else {
+		e = (void *)storage + offsetof(drop_event_t, __event_filed);
+		event_size = sizeof(drop_event_t);
+	}
 	e->location = *(u64 *)info_tp_args(info, 16, 1);
 	e->reason = reason;
-	err = handle_entry(info);
-	if (!err)
-		do_event_output(info, event_size);
-	return err;
+	do_event_output(info, event_size);
+	return 0;
 }
 
 DEFINE_TP_SK(inet_sock_set_state, sock, inet_sock_set_state, 0, 8)

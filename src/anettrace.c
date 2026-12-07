@@ -899,6 +899,7 @@ int main(int argc, char *argv[])
 	}
 	return 0;
 err:
+	trace_cancel_async_symbols();
 	if (traffic_started)
 		traffic_stop(false);
 	perfetto_export_close(0);
