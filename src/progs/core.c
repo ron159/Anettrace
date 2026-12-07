@@ -441,10 +441,14 @@ static inline bool mode_has_context(bpf_args_t *args)
 
 static __always_inline u8 get_func_status(bpf_args_t *args, u16 func)
 {
-	if (func >= TRACE_MAX)
+	u32 idx = func;
+
+	/* Keep the bounds check and array index on the same verifier register. */
+	asm volatile("" : "+r"(idx));
+	if (idx >= TRACE_MAX)
 		return 0;
 
-	return args->trace_status[func];
+	return args->trace_status[idx];
 }
 
 static inline bool func_is_free(u8 status)
