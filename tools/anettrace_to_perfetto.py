@@ -650,6 +650,7 @@ class PerfettoExporter:
         stage_raw = str(record.get("stage", ""))
         rx_copy = stage_raw in (
             "APP-RX", "socket data copy to application",
+            "UDP receive buffer release", "skb_consume_udp",
             "skb_copy_datagram_iter", "skb_copy_and_csum_datagram_msg",
         )
         if self.trace_tags and not (

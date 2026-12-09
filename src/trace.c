@@ -70,6 +70,7 @@ bool trace_event_visible(const trace_t *trace, const event_t *event)
 		"udpv6_destroy_sock",
 		"skb_copy_datagram_iter",
 		"skb_copy_and_csum_datagram_msg",
+		"skb_consume_udp",
 		"tcp_v4_rcv",
 		"tcp_v6_rcv",
 		"sock_def_readable",
@@ -93,6 +94,7 @@ bool trace_event_visible(const trace_t *trace, const event_t *event)
 		"udpv6_rcv",
 		"skb_copy_datagram_iter",
 		"skb_copy_and_csum_datagram_msg",
+		"skb_consume_udp",
 	};
 	bool icmp_allowed = !trace_ctx.bpf_args.perfetto_skip_icmp;
 	bool tx_proto_ok;
@@ -143,10 +145,9 @@ const char *trace_event_name(const trace_t *trace, const event_t *event)
 	    trace_name_matches(trace, "udpv6_destroy_sock"))
 		return "UDP socket destroy";
 	if (trace_name_matches(trace, "skb_copy_datagram_iter") ||
-	    trace_name_matches(trace, "skb_copy_and_csum_datagram_msg"))
+	    trace_name_matches(trace, "skb_copy_and_csum_datagram_msg") ||
+	    trace_name_matches(trace, "skb_consume_udp"))
 		return "APP-RX";
-	if (trace_name_matches(trace, "skb_consume_udp"))
-		return "UDP receive buffer release";
 	if (trace_name_matches(trace, "tcp_close"))
 		return "TCP socket close";
 	if (trace_name_matches(trace, "tcp_sendmsg"))
@@ -760,7 +761,7 @@ static void trace_enable_perfetto_output()
 		&trace_ip_output, &trace_ip6_output,
 		&trace_tcp_skb_entail, &trace_skb_entail,
 		&trace_udp_send_skb, &trace_udp_v6_send_skb,
-		&trace_consume_skb, &trace_skb_consume_udp,
+		&trace_consume_skb,
 		&trace___kfree_skb, &trace_kfree_skb_partial,
 		&trace_skb_attempt_defer_free, &trace_skb_clone,
 	};

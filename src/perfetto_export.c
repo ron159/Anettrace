@@ -2622,7 +2622,8 @@ static void native_packet_overview_reset(void)
 static bool trace_is_rx_copy(const trace_t *trace)
 {
 	return trace && (!strcmp(trace->name, "skb_copy_datagram_iter") ||
-			 !strcmp(trace->name, "skb_copy_and_csum_datagram_msg"));
+			 !strcmp(trace->name, "skb_copy_and_csum_datagram_msg") ||
+			 !strcmp(trace->name, "skb_consume_udp"));
 }
 
 static void native_export_packet_event(const detail_event_t *detail,
