@@ -90,7 +90,7 @@ def validate(records, protocol, identifier, detailed):
         for kind in (request_type, reply_type):
             for direction, stage in (('tx', output), ('rx', receive)):
                 if not detailed:
-                    stage = f'{label} packet {"send" if direction == "tx" else "receive"}'
+                    stage = f'{label} {"TX" if direction == "tx" else "RX"}'
                 matching = [record for record in packets
                             if record['icmp_seq'] == sequence and record['icmp_type'] == kind
                             and record['direction'] == direction and record['stage'] == stage]

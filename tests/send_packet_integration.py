@@ -71,21 +71,19 @@ def exercise(binary, protocol, group=False, detailed=False):
             stages = ({'send': ('__tcp_transmit_skb',),
                        'receive': ('tcp_v4_rcv',)} if protocol == 'tcp' else
                       {'send': ('ip_output',), 'receive': ('udp_rcv',)})
-            expected = stages[direction] if detailed else (f'{protocol.upper()} packet {direction}',)
+            expected = stages[direction] if detailed else (
+                ('TX', 'TX SYN', 'TX SYN-ACK', 'TX FIN', 'TX RST') if direction == 'send'
+                else ('RX', 'RX SYN', 'RX SYN-ACK', 'RX FIN', 'RX RST'))
             matching = [r for r in packets if r['stage'] in expected]
             assert matching, (protocol, group, direction, packets, log.read_text())
             assert any(r['flow_anchor'] and r['flow_id'] for r in matching), matching
         calls = {r['call_id']: r for r in records if r['type'] == 'network_syscall'}
-        io_ids = {r['io_id'] for r in records
-                  if r['type'] in ('tx_write_start', 'rx_read_start')}
-        packet_ids = {r['packet_id'] for r in packets}
-        links = [r for r in records if r['type'] == 'packet_io_link'
-                 and r['packet_id'] in packet_ids]
         for direction in ('tx', 'rx'):
-            linked_calls = {r['call_id'] for r in links
-                            if r['direction'] == direction and r['io_id'] in io_ids
-                            and r['call_id'] in calls and calls[r['call_id']]['result'] > 0}
-            assert len(linked_calls) >= 3, (protocol, detailed, direction, links, calls)
+            linked_calls = {r['call_id'] for r in packets
+                            if r['direction'] == direction
+                            and r.get('call_id') in calls
+                            and calls[r['call_id']]['result'] > 0}
+            assert len(linked_calls) >= 3, (protocol, detailed, direction, packets, calls)
         created = {r['socket_id'] for r in records if r['type'] == 'socket_create'}
         bridges = [r for r in records if r['type'] == 'socket_flow_link'
                    and r['socket_id'] in created]

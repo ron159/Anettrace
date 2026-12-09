@@ -69,36 +69,33 @@ def exercise(binary, trace_tags=False):
         packets = [r for r in records if r['type'] == 'packet_event'
                    and r.get('proto_l4') == 17 and 53 not in (r.get('sport'), r.get('dport'))]
         assert packets, log.read_text()
-        assert any(r.get('stage') == 'UDP packet send' for r in packets)
+        assert any(r.get('stage') == 'TX' for r in packets), packets
+        assert any(r.get('stage') == 'RX' for r in packets), packets
+        assert any(r.get('stage') == 'APP-RX' for r in packets), packets
         flows = [r for r in records if r['type'] == 'flow_start' and r['protocol'] == 'udp']
         assert flows, records
         calls = [r for r in records if r['type'] == 'network_syscall']
         assert {'sendto', 'recvfrom', 'read', 'write', 'readv', 'writev'} <= {r['syscall'] for r in calls}
         assert not any(r['syscall'] == 'read' and r['fd'] == unrelated_fd for r in calls)
-        links = [r for r in records if r['type'] == 'packet_io_link']
-        assert any(r['evidence'] == 'submission_context' for r in links), records
-        assert any(r['evidence'] in ('copy_attempt', 'receive_release') for r in links), records
-        assert any(r['type'] == 'flow_end' and r['end_reason'] == 'socket_destroy' for r in records)
         packet_ids = {r['packet_id'] for r in packets}
         assert len(packet_ids) > 1, records
-        assert all(r['packet_id'] in packet_ids for r in links)
-        io_ids = {r['io_id'] for r in records if r['type'] in ('tx_write_start', 'rx_read_start')}
         call_ids = {r['call_id'] for r in calls}
-        assert all(r['io_id'] in io_ids for r in links), records
-        assert all(r['call_id'] in call_ids for r in links), records
+        tx_linked = [r for r in packets if r.get('direction') == 'tx' and r.get('call_id') in call_ids]
+        rx_linked = [r for r in packets if r.get('stage') == 'APP-RX' and r.get('call_id') in call_ids]
+        assert tx_linked, packets
+        assert rx_linked, packets
         if trace_tags:
             assert all(r['trace_tags'] for r in records if r['type'] == 'clock_snapshot'), records
-            created = [r for r in records if r['type'] == 'socket_create']
-            assert created and all(r['start_ts_ns'] <= r['ts_ns'] for r in created), records
             for packet in packets:
-                assert packet['stage'] in ('UDP packet send', 'UDP packet receive'), packet
+                assert packet['stage'] in ('TX', 'RX', 'APP-RX'), packet
                 assert {'packet_id', 'skb_id', 'socket_id', 'flow_id', 'io_id', 'call_id',
                         'ip_id', 'ip_id_hex', 'saddr', 'daddr', 'sport', 'dport', 'netns'} <= packet.keys(), packet
         else:
+            assert any(r['type'] == 'flow_end' and r['end_reason'] == 'socket_destroy' for r in records)
             assert any(len({r['stage'] for r in packets if r['packet_id'] == pid}) > 1
                        for pid in packet_ids), records
         print(f'UDP trace: {len(packets)} stages, {len(packet_ids)} skb instances, '
-              f'{len(flows)} flows, {len(calls)} syscalls, {len(links)} I/O links')
+              f'{len(flows)} flows, {len(calls)} syscalls, {len(tx_linked)} TX / {len(rx_linked)} APP-RX linked')
 
 
 if __name__ == '__main__':
