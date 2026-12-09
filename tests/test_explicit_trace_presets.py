@@ -42,8 +42,12 @@ class ExplicitTracePresetTests(unittest.TestCase):
 enum { TRACE_MODE_TIMELINE, TRACE_MODE_BASIC, TRACE_MODE_DIAG, TRACE_MODE_SOCK,
        TRACE_MODE_MONITOR, TRACE_MODE_DROP, TRACE_MODE_RTT, TRACE_MODE_LATENCY };
 enum { PERFETTO_MODE_COMPACT = 0, PERFETTO_MODE_TAGS = 1, PERFETTO_MODE_DETAIL = 2 };
+#ifndef IPPROTO_ICMP
 #define IPPROTO_ICMP 1
+#endif
+#ifndef IPPROTO_ICMPV6
 #define IPPROTO_ICMPV6 58
+#endif
 #define TRACE_MODE_BPF_CTX_MASK ((1U<<TRACE_MODE_TIMELINE)|(1U<<TRACE_MODE_DIAG)|(1U<<TRACE_MODE_LATENCY))
 typedef struct { char name[64]; unsigned index, status, monitor; bool def; } trace_t;
 typedef struct { int unused; } trace_group_t;
