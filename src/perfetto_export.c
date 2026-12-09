@@ -1835,17 +1835,6 @@ static struct pending_io *pending_io_add(u16 func, u32 tid)
 	pending = pending_io_find(func, tid);
 	if (pending)
 		return pending;
-	for (size_t i = 0; i < pending_syscall_count; i++) {
-		network_syscall_event_t *call = &pending_syscalls[i].event;
-		if (!pending_syscalls[i].active || !flow || !detail->syscall_start_ts)
-			continue;
-		if (call->tid == detail->io_tid && call->tgid == detail->io_tgid &&
-		    call->start_ts == detail->syscall_start_ts) {
-			if (call->kind != NETWORK_SYS_SENDMMSG &&
-			    call->kind != NETWORK_SYS_RECVMMSG)
-				pending_syscalls[i].flow_id = flow->id;
-		}
-	}
 	for (size_t i = 0; i < pending_io_count; i++) {
 		if (pending_ios[i].active)
 			continue;
