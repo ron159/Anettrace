@@ -64,32 +64,18 @@ bool trace_event_visible(const trace_t *trace, const event_t *event)
 	static const char *const compact_events[] = {
 		"sk_alloc",
 		"inet_sock_set_state",
-		"tcp_sendmsg",
-		"tcp_recvmsg",
 		"tcp_close",
 		"tcp_v4_destroy_sock",
 		"udp_destroy_sock",
 		"udpv6_destroy_sock",
-		"skb_consume_udp",
 		"skb_copy_datagram_iter",
 		"skb_copy_and_csum_datagram_msg",
+		"skb_consume_udp",
 		"tcp_v4_rcv",
 		"tcp_v6_rcv",
-		"tcp_queue_rcv",
-		"tcp_data_queue_ofo",
-		"udp_queue_rcv_skb",
-		"udpv6_queue_rcv_skb",
-		"__udp_queue_rcv_skb",
-		"__udp_enqueue_schedule_skb",
 		"sock_def_readable",
-		"udp_sendmsg",
-		"udpv6_sendmsg",
 		"udp_rcv",
 		"udpv6_rcv",
-		"icmp_rcv",
-		"icmpv6_rcv",
-		"udp_recvmsg",
-		"udpv6_recvmsg",
 		"connect_sys_enter",
 		"connect_sys_exit",
 		"inet_stream_connect",
@@ -101,21 +87,34 @@ bool trace_event_visible(const trace_t *trace, const event_t *event)
 		"tcp_ack_update_rtt",
 		"kfree_skb",
 	};
+	static const char *const tag_events[] = {
+		"tcp_v4_rcv",
+		"tcp_v6_rcv",
+		"udp_rcv",
+		"udpv6_rcv",
+		"skb_copy_datagram_iter",
+		"skb_copy_and_csum_datagram_msg",
+		"skb_consume_udp",
+	};
+	bool icmp_allowed = !trace_ctx.bpf_args.perfetto_skip_icmp;
+	bool tx_proto_ok;
 	size_t i;
 
 	if (!trace || !event || !trace_ctx.bpf_args.perfetto ||
 	    trace_ctx.args.trace_detail)
 		return true;
+	tx_proto_ok = event->pkt.proto_l4 == IPPROTO_TCP ||
+		      event->pkt.proto_l4 == IPPROTO_UDP ||
+		      (icmp_allowed &&
+		       (event->pkt.proto_l4 == IPPROTO_ICMP ||
+			event->pkt.proto_l4 == IPPROTO_ICMPV6));
+	if (trace_name_matches(trace, "dev_hard_start_xmit"))
+		return tx_proto_ok;
+	if (icmp_allowed &&
+	    (trace_name_matches(trace, "icmp_rcv") ||
+	     trace_name_matches(trace, "icmpv6_rcv")))
+		return true;
 	if (trace_ctx.args.trace_tags) {
-		/* Keep socket/I/O evidence live internally; only packet anchors are
-		 * drawn. The exporter hides the internal socket and I/O events. */
-		static const char *const tag_events[] = {
-			"sk_alloc", "inet_sock_set_state", "tcp_sendmsg", "tcp_recvmsg",
-			"tcp_close", "tcp_v4_destroy_sock", "udp_destroy_sock", "udpv6_destroy_sock",
-			"udp_sendmsg", "udpv6_sendmsg", "udp_recvmsg", "udpv6_recvmsg",
-			"ip_output", "ip6_output", "tcp_v4_rcv", "tcp_v6_rcv",
-			"udp_rcv", "udpv6_rcv", "icmp_rcv", "icmpv6_rcv",
-		};
 		for (i = 0; i < sizeof(tag_events) / sizeof(tag_events[0]); i++)
 			if (trace_name_matches(trace, tag_events[i]))
 				return true;
@@ -123,12 +122,6 @@ bool trace_event_visible(const trace_t *trace, const event_t *event)
 	}
 	if (trace_name_matches(trace, "__tcp_transmit_skb"))
 		return trace_ctx.args.connect_diagnostics;
-	if (trace_name_matches(trace, "ip_output") ||
-	    trace_name_matches(trace, "ip6_output"))
-		return event->pkt.proto_l4 == IPPROTO_TCP ||
-		       event->pkt.proto_l4 == IPPROTO_UDP ||
-		       event->pkt.proto_l4 == IPPROTO_ICMP ||
-		       event->pkt.proto_l4 == IPPROTO_ICMPV6;
 	for (i = 0; i < sizeof(compact_events) / sizeof(compact_events[0]); i++)
 		if (trace_name_matches(trace, compact_events[i]))
 			return true;
@@ -138,7 +131,7 @@ bool trace_event_visible(const trace_t *trace, const event_t *event)
 const char *trace_event_name(const trace_t *trace, const event_t *event)
 {
 	const packet_t *packet;
-	bool ip_output, tx;
+	bool tx_out, tx;
 
 	if (!trace)
 		return "unknown";
@@ -152,10 +145,9 @@ const char *trace_event_name(const trace_t *trace, const event_t *event)
 	    trace_name_matches(trace, "udpv6_destroy_sock"))
 		return "UDP socket destroy";
 	if (trace_name_matches(trace, "skb_copy_datagram_iter") ||
-	    trace_name_matches(trace, "skb_copy_and_csum_datagram_msg"))
-		return "socket data copy to application";
-	if (trace_name_matches(trace, "skb_consume_udp"))
-		return "UDP receive buffer release";
+	    trace_name_matches(trace, "skb_copy_and_csum_datagram_msg") ||
+	    trace_name_matches(trace, "skb_consume_udp"))
+		return "APP-RX";
 	if (trace_name_matches(trace, "tcp_close"))
 		return "TCP socket close";
 	if (trace_name_matches(trace, "tcp_sendmsg"))
@@ -185,42 +177,43 @@ const char *trace_event_name(const trace_t *trace, const event_t *event)
 		return trace->name;
 
 	packet = &event->pkt;
-	ip_output = trace_name_matches(trace, "ip_output") ||
-		    trace_name_matches(trace, "ip6_output");
+	tx_out = trace_name_matches(trace, "dev_hard_start_xmit") ||
+		 trace_name_matches(trace, "ip_output") ||
+		 trace_name_matches(trace, "ip6_output");
 	if (packet->proto_l4 == IPPROTO_ICMP &&
-	    (ip_output || trace_name_matches(trace, "icmp_rcv")))
-		return ip_output ? "ICMP packet send" : "ICMP packet receive";
+	    (tx_out || trace_name_matches(trace, "icmp_rcv")))
+		return tx_out ? "ICMP TX" : "ICMP RX";
 	if (packet->proto_l4 == IPPROTO_ICMPV6 &&
-	    (ip_output || trace_name_matches(trace, "icmpv6_rcv")))
-		return ip_output ? "ICMPv6 packet send" : "ICMPv6 packet receive";
+	    (tx_out || trace_name_matches(trace, "icmpv6_rcv")))
+		return tx_out ? "ICMPv6 TX" : "ICMPv6 RX";
 	tx = trace_name_matches(trace, "__tcp_transmit_skb") ||
-	     (ip_output && packet->proto_l4 == IPPROTO_TCP);
+	     (tx_out && packet->proto_l4 == IPPROTO_TCP);
 	if (tx || trace_name_matches(trace, "tcp_v4_rcv") ||
 	    trace_name_matches(trace, "tcp_v6_rcv")) {
 		if (packet->l4.tcp.flags & TCP_FLAGS_SYN)
 			return packet->l4.tcp.flags & TCP_FLAGS_ACK ?
-			       (tx ? "TCP SYN-ACK send" : "TCP SYN-ACK receive") :
-			       (tx ? "TCP SYN send" : "TCP SYN receive");
+			       (tx ? "TX SYN-ACK" : "RX SYN-ACK") :
+			       (tx ? "TX SYN" : "RX SYN");
 		if (packet->l4.tcp.flags & TCP_FLAGS_RST)
-			return tx ? "TCP RST send" : "TCP RST receive";
+			return tx ? "TX RST" : "RX RST";
 		if (packet->l4.tcp.flags & TCP_FLAGS_FIN)
-			return tx ? "TCP FIN send" : "TCP FIN receive";
-		return tx ? "TCP packet send" : "TCP packet receive";
+			return tx ? "TX FIN" : "RX FIN";
+		return tx ? "TX" : "RX";
 	}
-	if ((ip_output || trace_name_matches(trace, "udp_rcv") ||
+	if ((tx_out || trace_name_matches(trace, "udp_rcv") ||
 	     trace_name_matches(trace, "udpv6_rcv")) &&
 	    packet->proto_l4 == IPPROTO_UDP &&
 	    ntohs(packet->l4.min.sport) != 53 &&
 	    ntohs(packet->l4.min.dport) != 53)
-		return ip_output ? "UDP packet send" : "UDP packet receive";
-	if (ip_output)
+		return tx_out ? "TX" : "RX";
+	if (tx_out)
 		return packet->proto_l4 == IPPROTO_UDP &&
 		       ntohs(packet->l4.min.dport) == 53 ?
-		       "DNS query send" : "DNS response send";
+		       "TX query" : "TX resp";
 	if (trace_name_matches(trace, "udp_rcv") ||
 	    trace_name_matches(trace, "udpv6_rcv"))
 		return ntohs(packet->l4.min.sport) == 53 ?
-		       "DNS response receive" : "DNS query receive";
+		       "RX resp" : "RX query";
 	return trace->name;
 }
 
@@ -492,7 +485,8 @@ static int trace_prepare_mode(trace_args_t *args)
 	case TRACE_MODE_DIAG:
 		trace_all_set_ret();
 	case TRACE_MODE_TIMELINE:
-		if (!trace_ctx.args.traces_noclone) {
+		if (!trace_ctx.args.traces_noclone &&
+		    !(trace_ctx.bpf_args.perfetto && trace_ctx.args.trace_tags)) {
 			/* enable skb clone trace */
 			trace_set_ret(&trace_skb_clone);
 		}
@@ -673,14 +667,27 @@ static void trace_prepare_pesudo(trace_args_t *args, bpf_args_t *bpf_args)
 		&trace_qdisc_enqueue, &trace_qdisc_dequeue,
 		&trace_dev_hard_start_xmit,
 	};
+	static char perfetto_tags_traces[] =
+		"network_sys_enter,network_sys_exit,"
+		"sk_alloc,tcp_sendmsg,tcp_recvmsg,udp_sendmsg,udpv6_sendmsg,"
+		"udp_recvmsg,udpv6_recvmsg,tcp_close,tcp_v4_destroy_sock,"
+		"udp_destroy_sock,udpv6_destroy_sock,"
+		"ip_output,ip6_output,dev_hard_start_xmit,"
+		"tcp_skb_entail,skb_entail,"
+		"tcp_v4_rcv,tcp_v6_rcv,tcp_v4_do_rcv,tcp_v6_do_rcv,"
+		"udp_rcv,udpv6_rcv,udp_unicast_rcv_skb,udp6_unicast_rcv_skb,"
+		"skb_copy_datagram_iter,skb_copy_and_csum_datagram_msg,"
+		"consume_skb,skb_consume_udp";
 	static char perfetto_compact_traces[] =
 		"network_sys_enter,network_sys_exit,"
 		"sk_alloc,inet_sock_set_state,tcp_sendmsg,tcp_recvmsg,tcp_close,tcp_v4_destroy_sock,"
 		"udp_destroy_sock,udpv6_destroy_sock,skb_consume_udp,skb_copy_datagram_iter,skb_copy_and_csum_datagram_msg,"
 		"consume_skb,kfree_skb,__kfree_skb,kfree_skb_partial,skb_attempt_defer_free,"
 		"__tcp_transmit_skb,udp_sendmsg,udpv6_sendmsg,"
-		"ip_output,ip6_output,tcp_v4_rcv,tcp_v6_rcv,"
-		"udp_rcv,udpv6_rcv,udp_recvmsg,udpv6_recvmsg,icmp_rcv,icmpv6_rcv";
+		"ip_output,ip6_output,dev_hard_start_xmit,"
+		"tcp_v4_rcv,tcp_v6_rcv,udp_rcv,udpv6_rcv,udp_recvmsg,udpv6_recvmsg,"
+		"sock_def_readable,tcp_retransmit_skb,tcp_v4_send_reset,tcp_v6_send_reset,"
+		"tcp_send_active_reset";
 	/* Detailed capture follows the complete registered catalogue, including
 	 * optional kernel paths. Availability and explicit exclusions still apply.
 	 * Protocol parsing and export remain scoped to TCP/UDP and ICMP events. */
@@ -693,13 +700,24 @@ static void trace_prepare_pesudo(trace_args_t *args, bpf_args_t *bpf_args)
 	size_t i;
 
 	if (args->perfetto_events || args->capture_trace) {
+		bool icmp_requested =
+			bpf_args->pkt.l4_proto == IPPROTO_ICMP ||
+			bpf_args->pkt.l4_proto == IPPROTO_ICMPV6;
+
 		bpf_args->perfetto = true;
 		bpf_args->detail = true;
+		bpf_args->perfetto_mode = args->trace_detail ?
+			PERFETTO_MODE_DETAIL :
+			(args->trace_tags ? PERFETTO_MODE_TAGS :
+					    PERFETTO_MODE_COMPACT);
+		bpf_args->perfetto_skip_icmp =
+			!args->trace_detail && !icmp_requested;
 		if (!args->traces)
 			args->traces = args->connect_diagnostics ?
 				connect_diagnostic_traces :
 				(args->trace_detail ? perfetto_detailed_traces :
-						      perfetto_compact_traces);
+				(args->trace_tags ? perfetto_tags_traces :
+						    perfetto_compact_traces));
 		trace_set_ret(&trace_sk_alloc);
 		trace_set_ret(&trace_tcp_sendmsg);
 		trace_set_ret(&trace_tcp_recvmsg);
@@ -736,6 +754,32 @@ static void trace_enable_default()
 
 static void trace_enable_perfetto_output()
 {
+	static trace_t *silent_common[] = {
+		&trace_tcp_sendmsg, &trace_tcp_recvmsg,
+		&trace_udp_sendmsg, &trace_udpv6_sendmsg,
+		&trace_udp_recvmsg, &trace_udpv6_recvmsg,
+		&trace_ip_output, &trace_ip6_output,
+		&trace_tcp_skb_entail, &trace_skb_entail,
+		&trace_udp_send_skb, &trace_udp_v6_send_skb,
+		&trace_consume_skb,
+		&trace___kfree_skb, &trace_kfree_skb_partial,
+		&trace_skb_attempt_defer_free, &trace_skb_clone,
+	};
+	static trace_t *silent_rx_internal[] = {
+		&trace_tcp_v4_do_rcv, &trace_tcp_v6_do_rcv,
+		&trace_tcp_rcv_established, &trace_tcp_rcv_state_process,
+		&trace_tcp_queue_rcv, &trace_tcp_data_queue_ofo,
+		&trace_udp_unicast_rcv_skb, &trace_udp6_unicast_rcv_skb,
+		&trace_udp_queue_rcv_skb, &trace_udpv6_queue_rcv_skb,
+		&trace___udp_queue_rcv_skb, &trace___udp_enqueue_schedule_skb,
+	};
+	static trace_t *silent_tags_only[] = {
+		&trace_sk_alloc,
+		&trace_tcp_close, &trace_tcp_v4_destroy_sock,
+		&trace_udp_destroy_sock, &trace_udpv6_destroy_sock,
+	};
+	size_t i;
+
 	if (trace_ctx.bpf_args.wakeup_chain) {
 		trace_set_enable(&trace_network_sched_waking);
 		trace_set_enable(&trace_network_sched_wakeup);
@@ -748,20 +792,24 @@ static void trace_enable_perfetto_output()
 		trace_set_invalid_reason(&trace_network_sched_wakeup, "wakeup-chain disabled");
 		trace_set_invalid_reason(&trace_network_sched_switch, "wakeup-chain disabled");
 	}
-	/* Compact send markers need the completed IP header. Protocol groups
-	 * select transport probes, so also enable their output dependencies.
-	 * Apply user exclusions afterwards, just like all other selections. */
 	if (!trace_ctx.bpf_args.perfetto || trace_ctx.args.connect_diagnostics)
 		return;
 	/* Explicit protocol groups need the same lifetime and application-call
 	 * anchors as the default preset. Exclusions below still take precedence. */
 	trace_set_enable(&trace_sk_alloc);
-	trace_set_enable(&trace_inet_sock_set_state);
 	trace_set_enable(&trace_network_sys_enter);
 	trace_set_enable(&trace_network_sys_exit);
+	if (!trace_ctx.args.trace_tags)
+		trace_set_enable(&trace_inet_sock_set_state);
+	if (!trace_ctx.bpf_args.perfetto_skip_icmp && !trace_ctx.args.trace_detail) {
+		trace_set_enable(&trace_icmp_rcv);
+		trace_set_enable(&trace_icmpv6_rcv);
+		trace_set_enable(&trace_dev_hard_start_xmit);
+	}
 	if (trace_is_enable(&trace___tcp_transmit_skb)) {
 		trace_set_enable(&trace_ip_output);
 		trace_set_enable(&trace_ip6_output);
+		trace_set_enable(&trace_dev_hard_start_xmit);
 		trace_set_enable(&trace_tcp_skb_entail);
 		trace_set_enable(&trace_skb_entail);
 	}
@@ -769,41 +817,77 @@ static void trace_enable_perfetto_output()
 		trace_set_enable(&trace_udp_send_skb);
 	if (trace_is_enable(&trace_udpv6_sendmsg))
 		trace_set_enable(&trace_udp_v6_send_skb);
-	if (trace_is_enable(&trace_udp_send_skb))
+	if (trace_is_enable(&trace_udp_send_skb)) {
 		trace_set_enable(&trace_ip_output);
-	if (trace_is_enable(&trace_udp_v6_send_skb))
+		trace_set_enable(&trace_dev_hard_start_xmit);
+	}
+	if (trace_is_enable(&trace_udp_v6_send_skb)) {
 		trace_set_enable(&trace_ip6_output);
-	if (trace_is_enable(&trace_icmp_rcv))
+		trace_set_enable(&trace_dev_hard_start_xmit);
+	}
+	if (trace_is_enable(&trace_icmp_rcv)) {
 		trace_set_enable(&trace_ip_output);
-	if (trace_is_enable(&trace_icmpv6_rcv))
+		trace_set_enable(&trace_dev_hard_start_xmit);
+	}
+	if (trace_is_enable(&trace_icmpv6_rcv)) {
 		trace_set_enable(&trace_ip6_output);
+		trace_set_enable(&trace_dev_hard_start_xmit);
+	}
 	/* Socket ownership first becomes observable below the transport entry.
-	 * Keep these correlation probes even when compact output hides their
-	 * intermediate stages or the user selected a protocol group explicitly. */
+	 * Keep correlation probes silent in L1/L2 so BPF maintains maps without
+	 * flooding the perf buffer. */
 	if (trace_is_enable(&trace_tcp_v4_rcv) ||
 	    trace_is_enable(&trace_tcp_v6_rcv) ||
 	    trace_is_enable(&trace_tcp_recvmsg)) {
 		trace_set_enable(&trace_tcp_v4_do_rcv);
 		trace_set_enable(&trace_tcp_v6_do_rcv);
-		trace_set_enable(&trace_tcp_rcv_established);
-		trace_set_enable(&trace_tcp_rcv_state_process);
-		trace_set_enable(&trace_tcp_queue_rcv);
-		trace_set_enable(&trace_tcp_data_queue_ofo);
-		trace_set_enable(&trace_sock_def_readable);
 		trace_set_enable(&trace_skb_copy_datagram_iter);
+		if (!trace_ctx.args.trace_tags) {
+			trace_set_enable(&trace_tcp_rcv_established);
+			trace_set_enable(&trace_tcp_rcv_state_process);
+			trace_set_enable(&trace_tcp_queue_rcv);
+			trace_set_enable(&trace_tcp_data_queue_ofo);
+			trace_set_enable(&trace_sock_def_readable);
+		}
 	}
 	if (trace_is_enable(&trace_udp_rcv) || trace_is_enable(&trace_udpv6_rcv) ||
 	    trace_is_enable(&trace_udp_recvmsg) || trace_is_enable(&trace_udpv6_recvmsg)) {
 		trace_set_enable(&trace_udp_unicast_rcv_skb);
 		trace_set_enable(&trace_udp6_unicast_rcv_skb);
-		trace_set_enable(&trace_udp_queue_rcv_skb);
-		trace_set_enable(&trace_udpv6_queue_rcv_skb);
-		trace_set_enable(&trace___udp_queue_rcv_skb);
-		trace_set_enable(&trace___udp_enqueue_schedule_skb);
-		trace_set_enable(&trace_sock_def_readable);
 		trace_set_enable(&trace_skb_consume_udp);
 		trace_set_enable(&trace_skb_copy_datagram_iter);
 		trace_set_enable(&trace_skb_copy_and_csum_datagram_msg);
+		if (!trace_ctx.args.trace_tags) {
+			trace_set_enable(&trace_udp_queue_rcv_skb);
+			trace_set_enable(&trace_udpv6_queue_rcv_skb);
+			trace_set_enable(&trace___udp_queue_rcv_skb);
+			trace_set_enable(&trace___udp_enqueue_schedule_skb);
+			trace_set_enable(&trace_sock_def_readable);
+		}
+	}
+	if (trace_ctx.args.trace_detail) {
+		/* Avoid capturing tcpdump's own PF_PACKET traffic by default. */
+		if (!(trace_packet_rcv.status & TRACE_EXPLICIT))
+			trace_set_invalid_reason(&trace_packet_rcv, "detail default");
+		if (!(trace_tpacket_rcv.status & TRACE_EXPLICIT))
+			trace_set_invalid_reason(&trace_tpacket_rcv, "detail default");
+		if (!(trace_packet_direct_xmit.status & TRACE_EXPLICIT))
+			trace_set_invalid_reason(&trace_packet_direct_xmit, "detail default");
+		return;
+	}
+	/* L1/L2: silence correlation-only probes in BPF so they update owner,
+	 * flow, I/O and packet-generation maps without emitting perf events. */
+	for (i = 0; i < ARRAY_SIZE(silent_common); i++)
+		trace_set_silent(silent_common[i]->index);
+	if (!trace_ctx.args.connect_diagnostics)
+		trace_set_silent(trace___tcp_transmit_skb.index);
+	if (!trace_ctx.bpf_args.rx_context) {
+		for (i = 0; i < ARRAY_SIZE(silent_rx_internal); i++)
+			trace_set_silent(silent_rx_internal[i]->index);
+	}
+	if (trace_ctx.args.trace_tags) {
+		for (i = 0; i < ARRAY_SIZE(silent_tags_only); i++)
+			trace_set_silent(silent_tags_only[i]->index);
 	}
 }
 
@@ -1074,7 +1158,8 @@ static int trace_prepare_traces()
 	if (!tracing_path)
 		return -ENOENT;
 
-	if ((1 << trace_ctx.mode) & TRACE_MODE_BPF_CTX_MASK)
+	if (((1 << trace_ctx.mode) & TRACE_MODE_BPF_CTX_MASK) &&
+	    !(trace_ctx.bpf_args.perfetto && trace_ctx.args.trace_tags))
 		trace_group_enable("life", 1);
 
 	trace_exec_cond();
@@ -1236,7 +1321,8 @@ static int trace_defer_symbols(void)
 	if (!tracing_path)
 		return -ENOENT;
 
-	if ((1 << trace_ctx.mode) & TRACE_MODE_BPF_CTX_MASK)
+	if (((1 << trace_ctx.mode) & TRACE_MODE_BPF_CTX_MASK) &&
+	    !(trace_ctx.bpf_args.perfetto && trace_ctx.args.trace_tags))
 		trace_group_enable("life", 1);
 
 	trace_exec_cond();

@@ -14,31 +14,36 @@ class IcmpCaptureTests(unittest.TestCase):
     def test_icmp_selection_enables_output_and_default_preset_has_receivers(self):
         source = (ROOT / "src/trace.c").read_text()
         preset = re.search(r'perfetto_compact_traces\[\] =([^;]+);', source).group(1)
+        # Compact and tags presets exclude ICMP by default; explicit --proto icmp/icmpv6 enables it.
         for receiver in ("icmp_rcv", "icmpv6_rcv"):
-            self.assertIn(receiver, preset)
+            self.assertNotIn(receiver, preset)
         selection = function(source, "trace_enable_perfetto_output")
         names = set(re.findall(r"&trace_([A-Za-z0-9_]+)", selection))
-        names.update(("icmp_rcv", "icmpv6_rcv", "ip_output", "ip6_output"))
+        names.update(("icmp_rcv", "icmpv6_rcv", "ip_output", "ip6_output", "dev_hard_start_xmit"))
         code = r'''
-typedef struct { bool enabled; } trace_t;
+#define TRACE_EXPLICIT (1U << 8)
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+typedef struct { bool enabled; unsigned index, status; } trace_t;
 static bool trace_is_enable(trace_t *trace) { return trace->enabled; }
 static void trace_set_enable(trace_t *trace) { trace->enabled=true; }
+static void trace_set_silent(int index) { (void)index; }
 static void trace_set_invalid_reason(trace_t *trace, const char *reason) {
     (void)reason; trace->enabled=false;
 }
-static struct { struct { bool perfetto, wakeup_chain; } bpf_args;
-    struct { bool connect_diagnostics; } args; } trace_ctx = {.bpf_args.perfetto=true};
+static struct { struct { bool perfetto, perfetto_skip_icmp, wakeup_chain, rx_context; } bpf_args;
+    struct { bool connect_diagnostics, trace_tags, trace_detail; } args; } trace_ctx = {
+    .bpf_args={.perfetto=true, .perfetto_skip_icmp=true}};
 ''' + "\n".join("static trace_t trace_" + name + ";" for name in sorted(names))
         result = self.run_source(code + "\n" + selection, r'''
 trace_icmp_rcv.enabled=true;
 trace_enable_perfetto_output();
-printf("%d %d ", trace_ip_output.enabled, trace_ip6_output.enabled);
-trace_icmp_rcv.enabled=false; trace_ip_output.enabled=false;
+printf("%d %d %d ", trace_ip_output.enabled, trace_ip6_output.enabled, trace_dev_hard_start_xmit.enabled);
+trace_icmp_rcv.enabled=false; trace_ip_output.enabled=false; trace_dev_hard_start_xmit.enabled=false;
 trace_icmpv6_rcv.enabled=true;
 trace_enable_perfetto_output();
-printf("%d %d", trace_ip_output.enabled, trace_ip6_output.enabled);
+printf("%d %d %d", trace_ip_output.enabled, trace_ip6_output.enabled, trace_dev_hard_start_xmit.enabled);
 ''')
-        self.assertEqual(result, ["1", "0", "0", "1"])
+        self.assertEqual(result, ["1", "0", "1", "0", "1", "1"])
 
     def test_icmp_packets_pass_without_entering_transport_flow_maps(self):
         source = (ROOT / "src/progs/core.c").read_text()
@@ -94,13 +99,13 @@ for (unsigned i=0; i<sizeof(protocols)/sizeof(protocols[0]); i++) {
         code = r'''
 typedef struct { const char *name; } trace_t;
 typedef struct { union { packet_t pkt; sock_t ske; }; } event_t;
-static struct { struct { bool perfetto; } bpf_args;
+static struct { struct { bool perfetto, perfetto_skip_icmp; } bpf_args;
     struct { bool trace_detail, trace_tags, connect_diagnostics; } args;
 } trace_ctx = {.bpf_args.perfetto=true};
 ''' + "".join(function(source, name) for name in (
             "trace_name_matches", "trace_event_visible", "trace_event_name"))
         result = self.run_source(code, r'''
-const char *names[] = {"ip_output", "icmp_rcv", "ip6_output", "icmpv6_rcv.constprop.0"};
+const char *names[] = {"dev_hard_start_xmit", "icmp_rcv", "dev_hard_start_xmit", "icmpv6_rcv.constprop.0"};
 for (unsigned i=0; i<4; i++) {
     event_t event = {.pkt.proto_l4=i<2 ? IPPROTO_ICMP : IPPROTO_ICMPV6};
     trace_t trace = {.name=names[i]};
@@ -116,20 +121,24 @@ trace_ctx.args.trace_detail=true;
 printf("%d ", trace_event_visible(&intermediate, &event));
 trace_ctx.bpf_args.perfetto=false;
 trace_ctx.args.trace_detail=false;
-printf("%s", trace_event_name(&intermediate, &event));
+printf("%s ", trace_event_name(&intermediate, &event));
+trace_ctx.bpf_args.perfetto=true;
+trace_ctx.bpf_args.perfetto_skip_icmp=true;
+trace_t rx = {.name="icmp_rcv"};
+printf("%d", trace_event_visible(&rx, &event));
 ''')
         self.assertEqual(result, """
-1 ICMP packet send 1 ip_output
-1 ICMP packet receive 1 icmp_rcv
-1 ICMPv6 packet send 1 ip6_output
-1 ICMPv6 packet receive 1 icmpv6_rcv.constprop.0
-0 1 ip_local_deliver
+1 ICMP TX 1 dev_hard_start_xmit
+1 ICMP RX 1 icmp_rcv
+1 ICMPv6 TX 1 dev_hard_start_xmit
+1 ICMPv6 RX 1 icmpv6_rcv.constprop.0
+0 1 ip_local_deliver 0
 """.split())
 
     def test_icmp_owner_requires_socket_evidence_even_when_current_task_matches(self):
         source = (ROOT / "src/progs/core.c").read_text()
         code = r'''
-typedef struct { u32 pid, uid; bool uid_enabled, rx_context; } bpf_args_t;
+typedef struct { u32 pid, uid; bool uid_enabled, rx_context, perfetto_skip_icmp; } bpf_args_t;
 typedef struct { union { packet_t pkt; sock_t ske; }; } event_t;
 typedef struct { u32 netns, owner_tid, owner_tgid, owner_uid, owner_socket_generation;
     u64 owner_socket_key; u8 direction, owner_valid, owner_pending, owner_evidence; } detail_event_t;

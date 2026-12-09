@@ -74,6 +74,47 @@ static const char sched_perfetto_config[] =
 	"%s"
 	"%s";
 
+static const char ui_perfetto_config[] =
+	"buffers: { size_kb: 65536 fill_policy: RING_BUFFER }\n"
+	"buffers: { size_kb: 2048 fill_policy: RING_BUFFER }\n"
+	"buffers: { size_kb: 4096 fill_policy: RING_BUFFER }\n"
+	"data_sources: { config { name: \"linux.process_stats\" "
+	"target_buffer: 1 process_stats_config { "
+	"scan_all_processes_on_start: true proc_stats_poll_ms: 5000 } } }\n"
+	"data_sources: { config { name: \"linux.ftrace\" target_buffer: 0 "
+	"ftrace_config {\n"
+	"atrace_categories: \"aidl\"\n"
+	"atrace_categories: \"am\"\n"
+	"atrace_categories: \"binder_driver\"\n"
+	"atrace_categories: \"binder_lock\"\n"
+	"atrace_categories: \"gfx\"\n"
+	"atrace_categories: \"input\"\n"
+	"atrace_categories: \"network\"\n"
+	"atrace_categories: \"sched\"\n"
+	"atrace_categories: \"sync\"\n"
+	"atrace_categories: \"view\"\n"
+	"atrace_categories: \"wm\"\n"
+	"atrace_apps: \"*\"\n"
+	"ftrace_events: \"sched/sched_switch\"\n"
+	"ftrace_events: \"sched/sched_wakeup\"\n"
+	"ftrace_events: \"sched/sched_wakeup_new\"\n"
+	"ftrace_events: \"sched/sched_waking\"\n"
+	"ftrace_events: \"sched/sched_process_exec\"\n"
+	"ftrace_events: \"sched/sched_process_exit\"\n"
+	"ftrace_events: \"sched/sched_process_free\"\n"
+	"ftrace_events: \"task/task_newtask\"\n"
+	"ftrace_events: \"task/task_rename\"\n"
+	"ftrace_events: \"power/suspend_resume\"\n"
+	"%s"
+	"buffer_size_kb: 16384\n"
+	"drain_period_ms: 500\n"
+	"} } }\n"
+	"data_sources: { config { name: "
+	"\"android.surfaceflinger.frametimeline\" target_buffer: 2 } }\n"
+	"%s"
+	"%s"
+	"incremental_state_config { clear_period_ms: 5000 }\n";
+
 /* Keep this aligned with PerfAllInOne's full perfetto_cfg.pbtx profile. */
 static const char full_perfetto_config[] =
 	"buffers: { size_kb: 200600 fill_policy: RING_BUFFER }\n"
@@ -305,6 +346,7 @@ static int write_config(__u32 duration_s, const char *profile,
 	}
 
 	template = !strcmp(profile, "full") ? full_perfetto_config :
+		   !strcmp(profile, "ui") ? ui_perfetto_config :
 		   sched_perfetto_config;
 	if (!ring_buffer)
 		snprintf(duration_line, sizeof(duration_line),
@@ -735,8 +777,8 @@ int trace_capture_start(const char *output, __u32 duration_s,
 		return -EINVAL;
 	if (duration_s > UINT_MAX - allowance_s)
 		return -EOVERFLOW;
-	if (!perfetto_config && strcmp(profile, "full") &&
-	    strcmp(profile, "sched"))
+	if (!perfetto_config && strcmp(profile, "ui") &&
+	    strcmp(profile, "full") && strcmp(profile, "sched"))
 		return -EINVAL;
 	err = resolve_output(output);
 	if (err)

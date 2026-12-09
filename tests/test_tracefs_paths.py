@@ -227,7 +227,9 @@ static trace_t traces[] = {
 static int prepared;
 static void record_prepared(void) { prepared++; }
 static struct { void (*prepare_traces)(void); } ops = {record_prepared};
-static struct { int mode; typeof(ops) *ops; } trace_ctx = {.ops=&ops};
+static struct { int mode; typeof(ops) *ops;
+    struct { bool trace_tags; } args;
+    struct { bool perfetto; } bpf_args; } trace_ctx = {.ops=&ops};
 #define TRACE_MODE_BPF_CTX_MASK 0
 #define TRACE_ATTACH_MANUAL 1
 #define TRACE_EXPLICIT (1U << 8)

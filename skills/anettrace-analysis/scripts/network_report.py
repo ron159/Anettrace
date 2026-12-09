@@ -20,11 +20,11 @@ import webbrowser
 SCHEMA = 'anettrace.network-performance.v1'
 ASSETS = Path(__file__).resolve().parents[1] / 'assets'
 CANONICAL = "s.category GLOB 'anettrace*' AND s.category != 'anettrace.socket.packet'"
-FIELDS = ('syscall', 'call_id', 'socket_id', 'owner_socket_id', 'flow_id', 'flow_tag',
-          'packet_id', 'tid', 'tgid', 'fd', 'direction', 'result', 'result_unit',
+FIELDS = ('syscall', 'call_id', 'call', 'socket_id', 'sock', 'owner_socket_id', 'flow_id', 'flow_tag', 'flow',
+          'packet_id', 'pkt', 'tid', 'tgid', 'fd', 'direction', 'dir', 'result', 'bytes', 'result_unit',
           'incomplete', 'start_clipped', 'local_addr', 'remote_addr',
-          'local_port', 'remote_port', 'saddr', 'daddr', 'sport', 'dport',
-          'ip_id', 'ip_id_valid', 'error', 'proto_l4', 'tcp_flags', 'tcp_seq', 'tcp_ack',
+          'local_port', 'remote_port', 'saddr', 'daddr', 'sport', 'dport', 'src', 'dst',
+          'ip_id', 'ip_id_valid', 'error', 'proto_l4', 'tcp_flags', 'flags', 'tcp_seq', 'seq', 'tcp_ack', 'ack',
           'uid', 'owner_uid', 'owner_tid', 'owner_tgid', 'owner_valid', 'protocol')
 APP_CATEGORIES = {'anettrace.syscall', 'anettrace.socket', 'anettrace.flow',
                   'anettrace.packet', 'anettrace.packet.drop'}
@@ -88,10 +88,82 @@ def application_identity(event):
     event['identity_source'] = source
 
 
+def _parse_endpoint(value):
+    if not value:
+        return None, None
+    text = str(value).strip()
+    if text.startswith('['):
+        end = text.find(']')
+        if end > 0:
+            addr = text[1:end]
+            port = int(text[end+2:]) if end + 2 < len(text) and text[end+1] == ':' and text[end+2:].isdigit() else None
+            return addr, port
+    if text.count(':') == 1:
+        addr, port = text.rsplit(':', 1)
+        if port.isdigit():
+            return addr, int(port)
+    return text, None
+
+
+def _parse_tcp_flags_str(value):
+    if isinstance(value, int):
+        return value
+    if not value:
+        return None
+    mapping = {'F': 1, 'S': 2, 'R': 4, 'P': 8, 'A': 16}
+    bits = 0
+    matched = False
+    for ch in str(value):
+        if ch in mapping:
+            bits |= mapping[ch]
+            matched = True
+        elif ch == '.':
+            matched = True
+    return bits if matched else None
+
+
+def _normalize_compact_fields(e):
+    for dst_key, src_key in (('call_id', 'call'), ('socket_id', 'sock'),
+                             ('flow_tag', 'flow'), ('packet_id', 'pkt'),
+                             ('direction', 'dir'), ('tcp_seq', 'seq'), ('tcp_ack', 'ack')):
+        if not e.get(dst_key) and e.get(src_key):
+            e[dst_key] = e[src_key]
+    if not e.get('saddr') and e.get('src'):
+        addr, port = _parse_endpoint(e['src'])
+        e['saddr'] = addr
+        if e.get('sport') is None and port is not None:
+            e['sport'] = port
+    if not e.get('daddr') and e.get('dst'):
+        addr, port = _parse_endpoint(e['dst'])
+        e['daddr'] = addr
+        if e.get('dport') is None and port is not None:
+            e['dport'] = port
+    if e.get('tcp_flags') is None and e.get('flags'):
+        e['tcp_flags'] = _parse_tcp_flags_str(e['flags'])
+    if e.get('result') is None and e.get('bytes') is not None:
+        e['result'] = scalar(e['bytes'])
+    if e.get('result') is None and e.get('error') is not None:
+        e['result'] = -1
+    if not e.get('protocol') and e.get('flow_tag'):
+        prefix = str(e['flow_tag']).split('-', 1)[0].lower()
+        if prefix in ('tcp', 'udp', 'dns', 'icmp', 'icmpv6'):
+            e['protocol'] = 'udp-dns' if prefix == 'dns' else prefix
+
+
+def _syscall_name(event):
+    if event.get('syscall'):
+        return event['syscall']
+    parts = str(event.get('name', '')).split()
+    if len(parts) >= 2 and parts[0] in ('TX', 'RX'):
+        return parts[1]
+    return parts[0] if parts else ''
+
+
 def enrich_events(events):
     contexts = defaultdict(lambda: defaultdict(set))
     socket_protocols = defaultdict(set)
     for e in events:
+        _normalize_compact_fields(e)
         application_identity(e)
         protocol = {6: 'tcp', 17: 'udp', 1: 'icmp', 58: 'icmpv6'}.get(e['proto_l4'])
         protocol = protocol or (str(e['protocol']).lower().replace('udp-dns', 'udp') if e['protocol'] else None)
@@ -105,7 +177,7 @@ def enrich_events(events):
             except ValueError: pass
         e['addresses'] = sorted(addresses)
         e['ports'] = sorted({e[f] for f in ('local_port', 'remote_port', 'sport', 'dport') if e[f] is not None})
-        e['syscalls'] = [e['syscall'] or e['name'].split(' ', 1)[0]] if e['category'] == 'anettrace.syscall' else []
+        e['syscalls'] = [_syscall_name(e)] if e['category'] == 'anettrace.syscall' else []
         if e['flow_id']:
             for field in ('protocols', 'flows', 'addresses', 'ports'):
                 contexts[e['flow_id']][field].update(e[field])
@@ -154,7 +226,7 @@ def select_events(events, filters, start):
     sockets = {s for e in selected for s in e['sockets']}
     present = {e['id'] for e in selected}
     for e in events:
-        if (e['category'] == 'anettrace.socket' and e['name'] == 'socket allocation'
+        if (e['category'] == 'anettrace.socket' and e['name'] in ('socket allocation', 'sock alloc')
                 and e['id'] not in present and set(e['sockets']) & sockets):
             selected.append({**e, 'context_only': True})
     return sorted(selected, key=lambda e: (e['ts'], e['id']))
@@ -240,7 +312,7 @@ def scalar(value):
 
 
 def call_direction(call):
-    name = call['syscall'] or call['name'].split(' ', 1)[0]
+    name = _syscall_name(call)
     if name.startswith(('send','write')):
         return 'tx'
     if name.startswith(('recv','read')):
@@ -431,11 +503,11 @@ def analyze(path, *, limit=50, trace_processor=None, filters=None):
             "GROUP BY ts,dur HAVING COUNT(*)>1")}
         for e in events:
             e['ambiguous'] = (e['ts'], e['dur']) in ambiguous
-            for f in ('tid','tgid','fd','result','error','incomplete','start_clipped',
-                      'ip_id','proto_l4','tcp_flags','tcp_seq','tcp_ack','uid','owner_uid',
+            for f in ('tid','tgid','fd','result','bytes','error','incomplete','start_clipped',
+                      'ip_id','proto_l4','tcp_flags','tcp_seq','seq','tcp_ack','ack','uid','owner_uid',
                       'owner_tid','owner_tgid','owner_valid','sport','dport','local_port','remote_port'):
                 e[f] = scalar(e[f])
-            for f in ('flow_id', 'socket_id', 'owner_socket_id', 'packet_id'):
+            for f in ('flow_id', 'socket_id', 'sock', 'owner_socket_id', 'packet_id', 'pkt', 'call_id', 'call'):
                 if str(e[f] or '').strip('0') == '':
                     e[f] = None
         enrich_events(events)
@@ -492,7 +564,7 @@ def socket_timelines(events):
         points = []
         for event in group:
             kinds = []
-            if event['category'] == 'anettrace.socket' and event['name'] == 'socket allocation':
+            if event['category'] == 'anettrace.socket' and event['name'] in ('socket allocation', 'sock alloc'):
                 kinds.append('create')
             elif event['category'] in ('anettrace.packet', 'anettrace.packet.drop'):
                 flags = event['tcp_flags']

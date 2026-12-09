@@ -40,46 +40,34 @@ class PerfettoConverterTest(unittest.TestCase):
         events = [p.track_event for p in trace.packet if p.HasField("track_event")]
         self.assertTrue(all(not e.flow_ids and not e.terminating_flow_ids for e in events))
         categories = {c for e in events for c in e.categories}
-        self.assertLessEqual(categories, {"anettrace.socket", "anettrace.packet",
-                                         "anettrace.syscall", "anettrace.metadata",
-                                         "anettrace.io.link"})
-        self.assertIn("socket allocation", {e.name for e in events})
+        self.assertLessEqual(categories, {"anettrace.packet", "anettrace.syscall",
+                                          "anettrace.metadata"})
+        self.assertNotIn("sock alloc", {e.name for e in events})
         self.assertNotIn("socket lifetime", {e.name for e in events})
         packets = [e for e in events if "anettrace.packet" in e.categories]
-        self.assertEqual(len(packets), 3)
+        self.assertEqual(len(packets), 4)
         args = {a.name: a.string_value for a in packets[0].debug_annotations}
-        for key in ("packet_id", "skb_id", "io_id", "call_id", "ip_id", "ip_id_hex",
-                    "saddr", "daddr", "sport", "dport", "ifindex", "netns", "mark"):
-            self.assertEqual(args[key], str(packet[key]), key)
-        self.assertEqual(args["socket_id"], "0000000000001001")
+        self.assertEqual(args["pkt"], str(packet["packet_id"]))
+        self.assertEqual(args["call"], "6001")
+        self.assertEqual(args["ip_id"], "0x1234")
+        self.assertEqual(args["src"], "10.0.0.1:443")
+        self.assertEqual(args["dst"], "10.0.0.2:40000")
+        self.assertEqual(args["sock"], "0000000000001001")
         self.assertIn("anettrace.syscall", categories)
 
     def test_trace_tags_udp_read_evidence_is_per_observation(self) -> None:
         records = self.chain_records()
-        first = next(r for r in records if r["type"] == "packet_io_link")
-        # A legacy link needs a matching UDP ingress. A new link identifies
-        # the skb directly, even when the ingress is outside the capture.
-        records.extend([
-            dict(first, ts_ns=first["ts_ns"] + 2_000_000_000,
-                 call_id="6002", evidence="receive_release"),
-            dict(first, packet_id="abcd", call_id="6003",
-                 proto_l4=17, packet_identity="skb_instance"),
-            dict(first, packet_id="ffff"),
-            dict(first, packet_identity="untracked_event", proto_l4=17),
-            dict(first, packet_identity="skb_instance", proto_l4=6),
-            dict(first, direction="tx"), dict(first, call_id="0"),
-            dict(first, io_id="0"), dict(first, evidence="socket_readable_callback"),
-            dict(first, evidence="copy_attempt", io_id="5555"),
-        ])
+        # Glue packet_io_link events do not emit separate triangles; APP-RX
+        # packet events carry packet->call linkage directly without arrows.
         trace = Trace.FromString(MODULE.PerfettoExporter(records, trace_tags=True).serialize())
         links = [p.track_event for p in trace.packet if "anettrace.io.link" in p.track_event.categories]
-        pairs = [dict((arg.name, arg.string_value) for arg in link.debug_annotations)
-                 for link in links]
-        self.assertEqual([(p["packet_id"], p["call_id"], p["evidence"]) for p in pairs],
-                         [("3001", "6001", "copy_attempt"), ("3001", "6002", "receive_release"),
-                          ("abcd", "6003", "copy_attempt")])
-        self.assertTrue(all(not link.flow_ids and not link.terminating_flow_ids for link in links))
-        self.assertIn("copy attempt", links[0].name)
+        self.assertEqual(links, [])
+        app_rx = [p.track_event for p in trace.packet
+                  if p.HasField("track_event") and p.track_event.name.startswith("APP-RX")]
+        self.assertEqual(len(app_rx), 1)
+        args = {a.name: a.string_value for a in app_rx[0].debug_annotations}
+        self.assertEqual((args["pkt"], args["call"], args["copy"]), ("3001", "6001", "512"))
+        self.assertFalse(app_rx[0].flow_ids or app_rx[0].terminating_flow_ids)
 
     def socket_overview_records(self) -> list[dict]:
         clock = MODULE.read_records(ROOT / "tests/fixtures/perfetto-events.jsonl")[0]
@@ -115,8 +103,14 @@ class PerfettoConverterTest(unittest.TestCase):
         # The last direct observation takes precedence for its event, but does
         # not allow that ambiguous flow to assign the first two packets.
         records[5]["flow_id"] = "0"
+        # Mirror tracks are OFF by default.
+        default_trace = Trace()
+        default_trace.ParseFromString(MODULE.PerfettoExporter(records).serialize())
+        self.assertFalse([p for p in default_trace.packet if p.HasField("track_event")
+                          and "anettrace.socket.packet" in p.track_event.categories])
+
         trace = Trace()
-        trace.ParseFromString(MODULE.PerfettoExporter(records).serialize())
+        trace.ParseFromString(MODULE.PerfettoExporter(records, socket_overview=True).serialize())
         originals = [p for p in trace.packet if p.HasField("track_event")
                      and any(c in p.track_event.categories
                              for c in ("anettrace.packet", "anettrace.packet.drop"))]
@@ -165,26 +159,26 @@ class PerfettoConverterTest(unittest.TestCase):
                  stage="ip_rcv", direction="rx", proto_l4=6),
         ]
         trace = Trace()
-        trace.ParseFromString(MODULE.PerfettoExporter(records).serialize())
+        trace.ParseFromString(MODULE.PerfettoExporter(records, socket_overview=True).serialize())
         mirrors = [p.track_event for p in trace.packet if p.HasField("track_event")
                    and "anettrace.socket.packet" in p.track_event.categories]
         args = [{a.name: a.string_value for a in event.debug_annotations} for event in mirrors]
-        self.assertEqual({a["packet_id"] for a in args}, {"3002", "3003", "3004"})
-        direct = next(a for a in args if a["packet_id"] == "3004")
-        self.assertEqual(int(direct["socket_id"], 16), 0x1002)
+        self.assertEqual({a["pkt"] for a in args}, {"3002", "3003", "3004"})
+        direct = next(a for a in args if a["pkt"] == "3004")
+        self.assertEqual(int(direct["sock"], 16), 0x1002)
 
     def test_socket_overview_exact_packet_evidence_wins_over_ambiguous_flow(self) -> None:
         records = self.socket_overview_records()
         records.append(dict(type="packet_io_link", ts_ns=records[1]["ts_ns"] + 30,
                             packet_id="3001", socket_id="1001", direction="rx"))
         trace = Trace()
-        trace.ParseFromString(MODULE.PerfettoExporter(records).serialize())
+        trace.ParseFromString(MODULE.PerfettoExporter(records, socket_overview=True).serialize())
         args = [{a.name: a.string_value for a in p.track_event.debug_annotations}
                 for p in trace.packet if p.HasField("track_event")
                 and "anettrace.socket.packet" in p.track_event.categories]
-        exact = [a for a in args if a["packet_id"] == "3001"]
+        exact = [a for a in args if a["pkt"] == "3001"]
         self.assertEqual(len(exact), 2)
-        self.assertEqual({int(a["socket_id"], 16) for a in exact}, {0x1001})
+        self.assertEqual({int(a["sock"], 16) for a in exact}, {0x1001})
 
     def test_socket_overview_loopback_packet_evidence_is_scoped_to_direction(self) -> None:
         clock = MODULE.read_records(ROOT / "tests/fixtures/perfetto-events.jsonl")[0]
@@ -202,17 +196,17 @@ class PerfettoConverterTest(unittest.TestCase):
         records += [dict(record, packet_id="3002", ts_ns=record["ts_ns"] + 10)
                     for record in records[1:] if record["socket_id"] != "1002"]
         trace = Trace()
-        trace.ParseFromString(MODULE.PerfettoExporter(records).serialize())
+        trace.ParseFromString(MODULE.PerfettoExporter(records, socket_overview=True).serialize())
         args = [{a.name: a.string_value for a in p.track_event.debug_annotations}
                 for p in trace.packet if p.HasField("track_event")
                 and "anettrace.socket.packet" in p.track_event.categories]
         self.assertEqual(len(args), 6)
         for arg in args:
-            self.assertIn(arg["direction"], ("tx", "rx"))
-            expected = 0x1001 if arg["direction"] == "tx" else 0x1002
-            self.assertEqual(int(arg["socket_id"], 16), expected)
-        second = [a for a in args if a["packet_id"] == "3002"]
-        self.assertEqual({a["direction"] for a in second}, {"tx"})
+            self.assertIn(arg["dir"], ("tx", "rx"))
+            expected = 0x1001 if arg["dir"] == "tx" else 0x1002
+            self.assertEqual(int(arg["sock"], 16), expected)
+        second = [a for a in args if a["pkt"] == "3002"]
+        self.assertEqual({a["dir"] for a in second}, {"tx"})
 
     def test_socket_overview_flow_fallback_checks_the_local_endpoint(self) -> None:
         clock = MODULE.read_records(ROOT / "tests/fixtures/perfetto-events.jsonl")[0]
@@ -239,11 +233,11 @@ class PerfettoConverterTest(unittest.TestCase):
                                         direction=direction, stage="packet_stage", proto_l4=6,
                                         saddr=packet_addr, sport=sport, daddr=packet_addr, dport=dport))
                 trace = Trace()
-                trace.ParseFromString(MODULE.PerfettoExporter(records).serialize())
+                trace.ParseFromString(MODULE.PerfettoExporter(records, socket_overview=True).serialize())
                 args = [{a.name: a.string_value for a in p.track_event.debug_annotations}
                         for p in trace.packet if p.HasField("track_event")
                         and "anettrace.socket.packet" in p.track_event.categories]
-                self.assertEqual({(a["packet_id"], a["direction"]) for a in args},
+                self.assertEqual({(a["pkt"], a["dir"]) for a in args},
                                  {("3001", "tx"), ("3003", "tx"), ("3004", "rx")})
 
     def test_socket_overview_packet_evidence_precedes_flow_endpoint_fallback(self) -> None:
@@ -255,17 +249,17 @@ class PerfettoConverterTest(unittest.TestCase):
         records.append(dict(type="packet_io_link", ts_ns=start + 30, packet_id="3001",
                             socket_id="1001", direction="rx"))
         trace = Trace()
-        trace.ParseFromString(MODULE.PerfettoExporter(records).serialize())
+        trace.ParseFromString(MODULE.PerfettoExporter(records, trace_detail=True, socket_overview=True).serialize())
         args = [{a.name: a.string_value for a in p.track_event.debug_annotations}
                 for p in trace.packet if p.HasField("track_event")
                 and "anettrace.socket.packet" in p.track_event.categories]
-        early = next(a for a in args if a["packet_id"] == "3001" and a["stage"] == "ip_rcv")
-        self.assertEqual(int(early["socket_id"], 16), 0x1001)
+        early = next(a for a in args if a["pkt"] == "3001" and a["stage"] == "ip_rcv")
+        self.assertEqual(int(early["sock"], 16), 0x1001)
 
     def test_socket_overview_navigation_imports_one_same_timestamp_edge_per_stage(self) -> None:
         records = self.socket_overview_records()
         records[5]["flow_id"] = "0"
-        encoded = MODULE.PerfettoExporter(records).serialize()
+        encoded = MODULE.PerfettoExporter(records, socket_overview=True).serialize()
         with TemporaryDirectory() as directory:
             path = Path(directory) / "overview.pftrace"
             path.write_bytes(encoded)
@@ -274,8 +268,8 @@ class PerfettoConverterTest(unittest.TestCase):
                     SELECT source.id AS source_id, mirror.id AS mirror_id,
                            source.ts AS source_ts, mirror.ts AS mirror_ts,
                            source.category AS source_category,
-                           extract_arg(source.arg_set_id, 'debug.packet_id') AS source_packet,
-                           extract_arg(mirror.arg_set_id, 'debug.packet_id') AS mirror_packet
+                           extract_arg(source.arg_set_id, 'debug.pkt') AS source_packet,
+                           extract_arg(mirror.arg_set_id, 'debug.pkt') AS mirror_packet
                     FROM flow f JOIN slice source ON source.id = f.slice_out
                     JOIN slice mirror ON mirror.id = f.slice_in
                     WHERE mirror.category = 'anettrace.socket.packet'
@@ -303,7 +297,7 @@ class PerfettoConverterTest(unittest.TestCase):
                 if owner:
                     record.update(owner_valid=True, owner_tgid=owner, owner_tid=70)
                 trace = Trace()
-                trace.ParseFromString(MODULE.PerfettoExporter([clock, record]).serialize())
+                trace.ParseFromString(MODULE.PerfettoExporter([clock, record], socket_overview=True).serialize())
                 descriptors = {p.track_descriptor.uuid: p.track_descriptor for p in trace.packet
                                if p.HasField("track_descriptor")}
                 mirror = next(p.track_event for p in trace.packet if p.HasField("track_event")
@@ -344,6 +338,10 @@ class PerfettoConverterTest(unittest.TestCase):
             packet_association="unassociated")
         add("rx_read_start", 65, io_id="5001", call_id="6001", flow_id="2001",
             socket_id="0000000000001001", stage="udp_recvmsg", protocol="udp")
+        add("packet_event", 70, packet_id="3001", flow_id="2001",
+            socket_id="0000000000001001", io_id="5001", call_id="6001",
+            stage="skb_copy_datagram_iter", direction="rx", proto_l4=17,
+            copy_bytes=512, flow_anchor=False)
         add("packet_io_link", 70, io_id="5001", call_id="6001", packet_id="3001",
             flow_id="2001", socket_id="0000000000001001", direction="rx",
             evidence="copy_attempt", offset=0, copy_bytes=512)
@@ -369,23 +367,17 @@ class PerfettoConverterTest(unittest.TestCase):
         events = [p.track_event for p in trace.packet if p.HasField("track_event")]
         packets = [e for e in events if "anettrace.packet" in e.categories]
         self.assertEqual([e.name for e in packets],
-                         ["udp-1 · udp_rcv", "udp-1 · udp_rcv", "udp-2 · udp_rcv"])
-        for event, packet_id in zip(packets, (0x3001, 0x3002, 0x3003)):
-            args = {a.name: a.string_value for a in event.debug_annotations}
-            self.assertEqual(set(event.flow_ids), {packet_id, MODULE.id_value(args["navigation_id"])})
-        bridges = [e for e in events if "anettrace.socket.flow" in e.categories]
-        self.assertEqual([set(e.flow_ids) for e in bridges],
-                         [{0x1001, 0x2001}, {0x1001, 0x2002}])
+                         ["RX udp-1", "RX udp-1", "RX udp-2", "APP-RX udp-1 (512B)"])
+        # Compact mode emits no glue triangles and no default overview arrows.
+        self.assertFalse([e for e in events if e.categories[0] in (
+            "anettrace.socket.flow", "anettrace.io.complete",
+            "anettrace.syscall.complete", "anettrace.socket.io",
+            "anettrace.io.link", "anettrace.socket.packet")])
         handoffs = [e for e in events if "anettrace.rx.handoff" in e.categories]
-        self.assertEqual([set(e.flow_ids) for e in handoffs],
-                         [{0x1001}, {0x1001}])
-        completions = [e for e in events if "anettrace.io.complete" in e.categories]
-        self.assertEqual(len(completions), 1)
-        self.assertEqual(set(completions[0].flow_ids), {0x6001})
-        self.assertEqual(set(completions[0].terminating_flow_ids), {0x5001})
+        self.assertEqual([e.name for e in handoffs], ["RDY udp-1", "RDY udp-2"])
 
     def test_chain_query_limits_packet_seed_and_resolves_syscall_thread(self) -> None:
-        encoded = MODULE.PerfettoExporter(self.chain_records()).serialize()
+        encoded = MODULE.PerfettoExporter(self.chain_records(), trace_detail=True).serialize()
         sql = (ROOT / "tools/perfetto_sql/network_chain.sql").read_text()
         with TemporaryDirectory() as directory:
             path = Path(directory) / "chain.pftrace"
@@ -398,10 +390,10 @@ class PerfettoConverterTest(unittest.TestCase):
 
                 packet_rows = query("packet_id", "3001")
                 self.assertEqual({r.packet_id for r in packet_rows if r.packet_id}, {"3001"})
-                self.assertTrue(any(r.name == "socket allocation" for r in packet_rows))
+                self.assertTrue(any(r.name == "sock alloc" for r in packet_rows))
                 self.assertEqual({r.handoff_id for r in packet_rows if r.handoff_id}, set())
                 syscall = next(r for r in packet_rows if r.category == "anettrace.syscall")
-                self.assertEqual((syscall.tid, syscall.result, syscall.bytes), (70, 512, 512))
+                self.assertEqual((syscall.tid, syscall.bytes), (70, 512))
                 self.assertEqual({r.packet_id for r in query("flow_id", "2001")
                                   if MODULE.nonzero_id(r.packet_id)},
                                  {"3001", "3002"})
@@ -410,30 +402,6 @@ class PerfettoConverterTest(unittest.TestCase):
                 self.assertEqual({r.packet_id for r in query("call_id", "6001") if r.packet_id},
                                  {"3001"})
                 self.assertEqual(query("packet_id", "0"), [])
-                # Verify actual imported arrow edges, not just protobuf IDs.
-                reached = list(processor.query("""
-                    WITH RECURSIVE reached(id) AS (
-                      SELECT id FROM slice WHERE category = 'anettrace.packet'
-                        AND extract_arg(arg_set_id, 'debug.packet_id') = '3001'
-                      UNION
-                      SELECT f.slice_in FROM flow f JOIN reached r ON r.id = f.slice_out
-                    )
-                    SELECT s.category, extract_arg(s.arg_set_id, 'debug.packet_id') AS packet_id
-                    FROM reached JOIN slice s USING (id)
-                """))
-                self.assertIn("anettrace.io.complete", {r.category for r in reached})
-                self.assertIn("anettrace.syscall.complete", {r.category for r in reached})
-                self.assertEqual({r.packet_id for r in reached if r.packet_id}, {"3001"})
-                creation_reached = list(processor.query("""
-                    WITH RECURSIVE reached(id) AS (
-                      SELECT id FROM slice WHERE name = 'socket allocation'
-                      UNION
-                      SELECT f.slice_in FROM flow f JOIN reached r ON r.id = f.slice_out
-                    )
-                    SELECT s.category FROM reached JOIN slice s USING (id)
-                """))
-                self.assertIn("anettrace.socket.io", {r.category for r in creation_reached})
-                self.assertIn("anettrace.syscall.complete", {r.category for r in creation_reached})
 
     def test_unassociated_zero_ids_and_incomplete_results_are_not_fabricated(self) -> None:
         clock = MODULE.read_records(ROOT / "tests/fixtures/perfetto-events.jsonl")[0]
@@ -449,28 +417,25 @@ class PerfettoConverterTest(unittest.TestCase):
         trace = Trace()
         trace.ParseFromString(MODULE.PerfettoExporter(records).serialize())
         events = [p.track_event for p in trace.packet if p.HasField("track_event")]
-        self.assertEqual(events[0].name, "udp · udp_rcv")
-        for event in events[:2]:
-            self.assertFalse(event.flow_ids)
-            self.assertFalse(event.correlation_id)
-        args = {a.name: a.string_value for a in events[-1].debug_annotations}
-        self.assertEqual(args["incomplete"], "true")
-        self.assertTrue({"result", "bytes", "error"}.isdisjoint(args))
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].name, "RX udp")
+        self.assertFalse(events[0].flow_ids)
+        self.assertFalse(events[0].correlation_id)
 
     def test_supplied_flow_tags_remain_consistent_and_late_packet_keeps_call_ids(self) -> None:
         clock = MODULE.read_records(ROOT / "tests/fixtures/perfetto-events.jsonl")[0]
         start = int(clock["monotonic_ns"]) + 100000
         event = dict(type="packet_event", ts_ns=start, packet_id="3001", flow_id="2001",
                      flow_tag="tcp-7", stage="dev_hard_start_xmit", proto_l4=6,
-                     owner_socket_id="1001", io_id="4001", call_id="5001")
-        exporter = MODULE.PerfettoExporter([clock, event])
+                     direction="tx", owner_socket_id="1001", io_id="4001", call_id="5001")
+        exporter = MODULE.PerfettoExporter([clock, event], trace_detail=True)
         trace = Trace()
         trace.ParseFromString(exporter.serialize())
         packet = next(p.track_event for p in trace.packet if p.HasField("track_event"))
         args = {a.name: a.string_value for a in packet.debug_annotations}
-        self.assertEqual(packet.name, "tcp-7 · dev_hard_start_xmit")
-        self.assertEqual({key: args[key] for key in ("socket_id", "io_id", "call_id")},
-                         dict(socket_id="1001", io_id="4001", call_id="5001"))
+        self.assertEqual(packet.name, "tcp-7 · dev_hard_start_xmit [.] seq=0")
+        self.assertEqual({key: args[key] for key in ("sock", "io_id", "call")},
+                         dict(sock="0000000000001001", io_id="4001", call="5001"))
         self.assertEqual(exporter.flow_label("2002", {"proto_l4": 6}), "tcp-8")
 
     def test_icmp_echo_packets_preserve_metadata_timestamps_and_packet_paths(self) -> None:
@@ -492,7 +457,7 @@ class PerfettoConverterTest(unittest.TestCase):
                              direction="rx", icmp_type=reply_type, saddr=dest, daddr=source)
                 records = [request, transmitted, reply]
                 trace = Trace()
-                trace.ParseFromString(MODULE.PerfettoExporter([clock] + records).serialize())
+                trace.ParseFromString(MODULE.PerfettoExporter([clock] + records, trace_detail=True).serialize())
                 packets = [p for p in trace.packet if p.HasField("track_event")]
                 self.assertEqual(len(packets), 3)
                 for packet, record in zip(packets, records):
@@ -504,9 +469,11 @@ class PerfettoConverterTest(unittest.TestCase):
                     self.assertEqual(event.type, TrackEvent.TYPE_INSTANT)
                     self.assertEqual(list(event.categories), ["anettrace.packet"])
                     self.assertFalse(event.correlation_id)
-                    for key in ("proto_l4", "direction", "saddr", "daddr", "icmp_type",
-                                "icmp_code", "icmp_id", "icmp_seq"):
-                        self.assertEqual(args[key], str(record[key]))
+                    self.assertEqual(args["dir"], record["direction"])
+                    self.assertEqual(args["src"], record["saddr"])
+                    self.assertEqual(args["dst"], record["daddr"])
+                    self.assertEqual(args["icmp"],
+                                     f"type={record['icmp_type']} code=0 id={0x1234} seq=7")
                     self.assertTrue({"sport", "dport"}.isdisjoint(args))
                 self.assertEqual(list(packets[0].track_event.flow_ids), [0x3001])
                 self.assertEqual(list(packets[1].track_event.terminating_flow_ids), [0x3001])
@@ -520,11 +487,10 @@ class PerfettoConverterTest(unittest.TestCase):
                     minimal = Trace.FromString(MODULE.PerfettoExporter(
                         [clock] + tagged, trace_tags=True).serialize())
                     visible = [p.track_event for p in minimal.packet if p.HasField("track_event")]
-                    self.assertEqual(len(visible), 2)
+                    self.assertEqual(len(visible), 3)
                     for event in visible:
                         attrs = {a.name: a.string_value for a in event.debug_annotations}
-                        self.assertEqual(attrs["icmp_id"], "4660")
-                        self.assertEqual(attrs["icmp_seq"], "7")
+                        self.assertIn("id=4660 seq=7", attrs["icmp"])
                         self.assertFalse(event.flow_ids or event.terminating_flow_ids)
 
     def test_icmp_errors_and_neighbor_discovery_do_not_display_echo_fields(self) -> None:
@@ -543,9 +509,9 @@ class PerfettoConverterTest(unittest.TestCase):
                 trace.ParseFromString(MODULE.PerfettoExporter([clock, record]).serialize())
                 event = next(p.track_event for p in trace.packet if p.HasField("track_event"))
                 args = {a.name: a.string_value for a in event.debug_annotations}
-                self.assertEqual(event.name, f"{label} · netif_receive_skb")
-                self.assertEqual(args["icmp_type"], str(icmp_type))
-                self.assertEqual(args["icmp_code"], str(icmp_code))
+                self.assertEqual(event.name, f"RX {label} t={icmp_type} c={icmp_code}")
+                self.assertEqual(args["icmp"], f"type={icmp_type} code={icmp_code}")
+                self.assertNotIn("id=", args["icmp"])
                 self.assertTrue({"sport", "dport", "icmp_id", "icmp_seq"}.isdisjoint(args))
 
     def test_incomplete_protocol_read_duration_has_no_success_result(self) -> None:
@@ -556,7 +522,7 @@ class PerfettoConverterTest(unittest.TestCase):
                    dict(common, type="rx_read_end", ts_ns=start + 1,
                         result=0, bytes=0, error=0, incomplete=True)]
         trace = Trace()
-        trace.ParseFromString(MODULE.PerfettoExporter(records).serialize())
+        trace.ParseFromString(MODULE.PerfettoExporter(records, trace_detail=True).serialize())
         end = next(p.track_event for p in trace.packet
                    if p.track_event.type == TrackEvent.TYPE_SLICE_END)
         args = {a.name: a.string_value for a in end.debug_annotations}
@@ -580,16 +546,15 @@ class PerfettoConverterTest(unittest.TestCase):
         ends = [p for p in trace.packet if p.track_event.type == TrackEvent.TYPE_SLICE_END]
         self.assertEqual(len(begins), 1)
         self.assertEqual(len(ends), 1)
-        self.assertIn("recvfrom", begins[0].track_event.name)
-        self.assertIn("tcp-1", begins[0].track_event.name)
+        self.assertEqual(begins[0].track_event.name, "RX recvfrom tcp-1 (EAGAIN)")
         self.assertEqual(ends[0].timestamp - begins[0].timestamp, 2000)
         args = {a.name: a.string_value for a in begins[0].track_event.debug_annotations}
-        self.assertEqual(args["error"], "11")
-        self.assertEqual(args["result"], "-11")
+        self.assertEqual(args["error"], "EAGAIN")
+        self.assertEqual(args["req"], "4096")
         descriptors = {p.track_descriptor.uuid: p.track_descriptor for p in trace.packet
                        if p.HasField("track_descriptor")}
         track = descriptors[begins[0].track_event.track_uuid]
-        self.assertEqual(track.name, "Network syscalls")
+        self.assertEqual(track.name, "Network")
         self.assertEqual(descriptors[track.parent_uuid].thread.tid, 70)
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "syscall.pftrace"
@@ -607,38 +572,31 @@ class PerfettoConverterTest(unittest.TestCase):
                         packet_id="0000000000003001", flow_id="0000000000004001",
                         tid=70, tgid=60, direction="tx", offset=0, copy_bytes=0,
                         evidence="submission_context"),
-                   dict(schema=MODULE.SCHEMA, type="packet_io_link", ts_ns=start + 1000,
+                   dict(schema=MODULE.SCHEMA, type="packet_event", ts_ns=start + 1000,
                         io_id="0000000000001002", call_id="0000000000002002",
                         packet_id="0000000000003002", flow_id="0000000000004001",
-                        tid=71, tgid=60, direction="rx", offset=12, copy_bytes=512,
-                        evidence="copy_attempt")]
+                        tid=71, tgid=60, direction="rx", proto_l4=6,
+                        stage="skb_copy_datagram_iter", copy_bytes=512)]
         trace = Trace()
         trace.ParseFromString(MODULE.PerfettoExporter([clock] + records).serialize())
+        # Glue packet_io_link emits no separate triangle; APP-RX packet carries call & copy directly.
         links = [packet.track_event for packet in trace.packet
                  if packet.HasField("track_event")
                  and "anettrace.io.link" in packet.track_event.categories]
-        self.assertEqual(len(links), 2)
+        self.assertEqual(links, [])
+        pkts = [packet.track_event for packet in trace.packet
+                if packet.HasField("track_event")
+                and "anettrace.packet" in packet.track_event.categories]
+        self.assertEqual(len(pkts), 1)
+        self.assertEqual(pkts[0].name, "APP-RX tcp-1 (512B)")
+        args = {arg.name: arg.string_value for arg in pkts[0].debug_annotations}
+        self.assertEqual((args["pkt"], args["call"], args["copy"]),
+                         ("0000000000003002", "0000000000002002", "512"))
         descriptors = {packet.track_descriptor.uuid: packet.track_descriptor
                        for packet in trace.packet if packet.HasField("track_descriptor")}
-        for link, record in zip(links, records):
-            self.assertEqual(link.type, TrackEvent.TYPE_INSTANT)
-            self.assertEqual(set(link.flow_ids),
-                             {int(record[key], 16) for key in ("packet_id", "io_id", "call_id")})
-            self.assertEqual(len(link.flow_ids), 3)
-            args = {arg.name: arg.string_value for arg in link.debug_annotations}
-            for key in ("packet_id", "io_id", "call_id", "flow_id", "offset", "copy_bytes", "evidence"):
-                self.assertEqual(args[key], str(record[key]))
-            self.assertEqual(descriptors[link.track_uuid].thread.tid, record["tid"])
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "packet-io-links.pftrace"
-            path.write_bytes(trace.SerializeToString())
-            with TraceProcessor(trace=str(path)) as processor:
-                rows = list(processor.query(
-                    "SELECT extract_arg(arg_set_id, 'debug.evidence') AS evidence, "
-                    "extract_arg(arg_set_id, 'debug.copy_bytes') AS copy_bytes "
-                    "FROM slice WHERE category = 'anettrace.io.link' ORDER BY ts"))
-                self.assertEqual([(row.evidence, row.copy_bytes) for row in rows],
-                                 [("submission_context", "0"), ("copy_attempt", "512")])
+        net_track = descriptors[pkts[0].track_uuid]
+        self.assertEqual(net_track.name, "Network")
+        self.assertEqual(descriptors[net_track.parent_uuid].thread.tid, 71)
 
     def test_incomplete_syscall_does_not_claim_success(self) -> None:
         clock = MODULE.read_records(ROOT / "tests/fixtures/perfetto-events.jsonl")[0]
@@ -688,6 +646,7 @@ typedef long long s64;
 typedef uint32_t u32;
 typedef uint8_t u8;
 struct proto_buffer { unsigned char *data; size_t size, capacity; bool failed; };
+static u64 native_annotation_iid(const char *name) { (void)name; return 0; }
 """ + helpers + annotations + """
 int main(void) {
     struct proto_buffer event = {};
@@ -757,7 +716,7 @@ int main(void) {
 
     def test_socket_packet_and_terminal_events(self) -> None:
         fixture = ROOT / "tests" / "fixtures" / "perfetto-events.jsonl"
-        encoded = MODULE.PerfettoExporter(MODULE.read_records(fixture)).serialize()
+        encoded = MODULE.PerfettoExporter(MODULE.read_records(fixture), trace_detail=True).serialize()
         trace = Trace()
         trace.ParseFromString(encoded)
 
@@ -766,14 +725,22 @@ int main(void) {
             for packet in trace.packet
             if packet.HasField("track_event")
         ]
-        self.assertIn("socket allocation", names)
-        self.assertIn("socket lifetime", names)
+        self.assertIn("sock alloc", names)
         self.assertIn("tcp-1", names)
         self.assertIn("tcp-1 · tcp_sendmsg", names)
-        self.assertIn("tcp_sendmsg_locked", names)
+        self.assertIn("tcp-1 · tcp_sendmsg_locked", names)
         self.assertIn("tcp-1 · tcp_recvmsg", names)
-        self.assertIn("tcp_close", names)
-        self.assertIn("ESTABLISHED → CLOSE", names)
+        self.assertIn("tcp-1 · tcp_close", names)
+        self.assertTrue(any(name.startswith("SYN_SENT") for name in names), names)
+
+        state_events = [
+            packet.track_event
+            for packet in trace.packet
+            if packet.HasField("track_event")
+            and "anettrace.socket.state" in packet.track_event.categories
+        ]
+        self.assertEqual([e.type for e in state_events],
+                         [TrackEvent.TYPE_SLICE_BEGIN, TrackEvent.TYPE_SLICE_END])
 
         packet_events = [
             packet.track_event
@@ -785,8 +752,6 @@ int main(void) {
             )
         ]
         self.assertEqual(len(packet_events), 3)
-        self.assertEqual({event.name for event in packet_events},
-                         {"tcp-1 · __tcp_transmit_skb", "tcp-1 · consume_skb", "tcp-1 · tcp_v4_rcv"})
         self.assertEqual({event.correlation_id for event in packet_events}, {0x2001})
         packet_annotations = [
             {annotation.name: annotation for annotation in event.debug_annotations}
@@ -798,7 +763,7 @@ int main(void) {
         )
         self.assertTrue(
             all(
-                annotations["flow_tag"].string_value == "tcp-1"
+                annotations["flow"].string_value == "tcp-1"
                 for annotations in packet_annotations
             )
         )
@@ -817,9 +782,7 @@ int main(void) {
             if annotations["stage"].string_value == "__tcp_transmit_skb"
         ]
         self.assertEqual(len(tx_packets), 1)
-        tx_annotations = {a.name: a.string_value for a in tx_packets[0].debug_annotations}
-        self.assertEqual(set(tx_packets[0].flow_ids),
-                         {0x3001, MODULE.id_value(tx_annotations["navigation_id"])})
+        self.assertEqual(set(tx_packets[0].flow_ids), {0x3001})
 
         rx_packets = [
             event
@@ -827,14 +790,12 @@ int main(void) {
             if annotations["stage"].string_value == "tcp_v4_rcv"
         ]
         self.assertEqual(len(rx_packets), 1)
-        rx_args = {a.name: a.string_value for a in rx_packets[0].debug_annotations}
-        self.assertEqual(set(rx_packets[0].flow_ids),
-                         {0x3002, MODULE.id_value(rx_args["navigation_id"])})
+        self.assertEqual(set(rx_packets[0].flow_ids), {0x3002})
         rx_annotations = {
             annotation.name: annotation
             for annotation in rx_packets[0].debug_annotations
         }
-        self.assertEqual(rx_annotations["direction"].string_value, "rx")
+        self.assertEqual(rx_annotations["dir"].string_value, "rx")
         self.assertEqual(rx_annotations["owner_uid"].string_value, str(10000))
 
         recv_begins = [
@@ -885,11 +846,8 @@ int main(void) {
         self.assertEqual(flow_annotations["rx_bytes"].string_value, str(512))
         self.assertEqual(flow_annotations["tx_packets"].string_value, str(1))
         self.assertEqual(flow_annotations["rx_packets"].string_value, str(1))
-        self.assertEqual(
-            flow_annotations["byte_scope"].string_value, "application_payload"
-        )
         self.assertEqual(flow_annotations["end_reason"].string_value, "tcp_close")
-        self.assertEqual(flow_annotations["incomplete"].string_value, "false")
+        self.assertNotIn("incomplete", flow_annotations)
 
         descriptors = {
             packet.track_descriptor.uuid: packet.track_descriptor
@@ -899,23 +857,6 @@ int main(void) {
         socket_parent = descriptors[flow_track].parent_uuid
         self.assertEqual(descriptors[socket_parent].name, "socket 00001001")
         self.assertNotEqual(descriptors[socket_parent].parent_uuid, 0)
-
-        lifetime_begins = [
-            packet.track_event
-            for packet in trace.packet
-            if packet.HasField("track_event")
-            and packet.track_event.name == "socket lifetime"
-        ]
-        self.assertEqual(len(lifetime_begins), 1)
-        lifetime_track = lifetime_begins[0].track_uuid
-        lifetime_ends = [
-            packet.track_event
-            for packet in trace.packet
-            if packet.HasField("track_event")
-            and packet.track_event.track_uuid == lifetime_track
-            and packet.track_event.type == TrackEvent.TYPE_SLICE_END
-        ]
-        self.assertEqual(len(lifetime_ends), 1)
 
         thread_descriptors = [
             packet.track_descriptor
@@ -996,15 +937,14 @@ int main(void) {
             if packet.HasField("track_event")
             and "anettrace.packet" in packet.track_event.categories
         )
+        self.assertEqual(packet.name, "TX dns-1 0x1201")
         annotations = {
             annotation.name: annotation for annotation in packet.debug_annotations
         }
-        self.assertEqual(annotations["ip_id"].string_value, str(0x2345))
-        self.assertEqual(annotations["ip_id_hex"].string_value, "0x2345")
-        self.assertEqual(annotations["dns_transaction_id"].string_value, str(0x1201))
-        self.assertEqual(
-            annotations["dns_transaction_id_hex"].string_value, "0x1201"
-        )
+        self.assertEqual(annotations["ip_id"].string_value, "0x2345")
+        self.assertEqual(annotations["dns_id"].string_value, "0x1201")
+        self.assertEqual(annotations["src"].string_value, "10.0.0.2:40000")
+        self.assertEqual(annotations["dst"].string_value, "1.1.1.1:53")
 
     def test_flow_labels_are_sequential_per_protocol(self) -> None:
         exporter = MODULE.PerfettoExporter([])
@@ -1217,7 +1157,7 @@ int main(void) {
             }
         )
 
-        encoded = MODULE.PerfettoExporter(records).serialize()
+        encoded = MODULE.PerfettoExporter(records, trace_detail=True).serialize()
         trace = Trace()
         trace.ParseFromString(encoded)
         begins = [
@@ -1292,34 +1232,27 @@ int main(void) {
                 end.timestamp - begin.timestamp, flow["end_ts"] - flow["start_ts"]
             )
 
+            begin_annotations = {
+                annotation.name: annotation
+                for annotation in begin.track_event.debug_annotations
+            }
             annotations = {
                 annotation.name: annotation
                 for annotation in end.track_event.debug_annotations
             }
-            for key in (
-                "duration_ns",
-                "tx_bytes",
-                "rx_bytes",
-                "tx_packets",
-                "rx_packets",
-            ):
-                expected = (
-                    flow["end_ts"] - flow["start_ts"]
-                    if key == "duration_ns"
-                    else flow[key]
-                )
-                self.assertEqual(annotations[key].string_value, str(expected))
-            self.assertEqual(annotations["owner_tid"].string_value, str(owner["owner_tid"]))
-            self.assertEqual(annotations["owner_tgid"].string_value, str(owner["owner_tgid"]))
-            self.assertEqual(annotations["owner_uid"].string_value, str(owner["owner_uid"]))
-            self.assertEqual(annotations["local_addr"].string_value, "10.0.0.2")
-            self.assertEqual(annotations["local_port"].string_value, str(flow["local_port"]))
-            self.assertEqual(
-                annotations["remote_addr"].string_value, flow["remote_addr"]
-            )
-            self.assertEqual(annotations["remote_port"].string_value, str(flow["remote_port"]))
+            self.assertEqual(annotations["dur_us"].string_value,
+                             str((flow["end_ts"] - flow["start_ts"]) // 1000))
+            for key in ("tx_bytes", "rx_bytes", "tx_packets", "rx_packets"):
+                self.assertEqual(annotations[key].string_value, str(flow[key]))
+            self.assertEqual(begin_annotations["src"].string_value,
+                             f"10.0.0.2:{flow['local_port']}")
+            self.assertEqual(begin_annotations["dst"].string_value,
+                             f"{flow['remote_addr']}:{flow['remote_port']}")
             self.assertEqual(annotations["end_reason"].string_value, flow["end_reason"])
-            self.assertEqual(annotations["incomplete"].string_value, str(flow["incomplete"]).lower())
+            if flow["incomplete"]:
+                self.assertEqual(annotations["incomplete"].string_value, "true")
+            else:
+                self.assertNotIn("incomplete", annotations)
 
         with TemporaryDirectory(prefix="anettrace-flow-") as directory:
             trace_path = Path(directory) / "interleaved-flows.pftrace"
@@ -1336,13 +1269,10 @@ int main(void) {
                           CAST(extract_arg(arg_set_id, 'debug.rx_bytes') AS INT) AS rx_bytes,
                           CAST(extract_arg(arg_set_id, 'debug.tx_packets') AS INT) AS tx_packets,
                           CAST(extract_arg(arg_set_id, 'debug.rx_packets') AS INT) AS rx_packets,
-                          CAST(extract_arg(arg_set_id, 'debug.owner_tid') AS INT) AS owner_tid,
-                          extract_arg(arg_set_id, 'debug.local_addr') AS local_addr,
-                          CAST(extract_arg(arg_set_id, 'debug.local_port') AS INT) AS local_port,
-                          extract_arg(arg_set_id, 'debug.remote_addr') AS remote_addr,
-                          CAST(extract_arg(arg_set_id, 'debug.remote_port') AS INT) AS remote_port,
+                          extract_arg(arg_set_id, 'debug.src') AS src,
+                          extract_arg(arg_set_id, 'debug.dst') AS dst,
                           extract_arg(arg_set_id, 'debug.end_reason') AS end_reason,
-                          extract_arg(arg_set_id, 'debug.incomplete') = 'true' AS incomplete
+                          COALESCE(extract_arg(arg_set_id, 'debug.incomplete') = 'true', 0) AS incomplete
                         FROM slice
                         WHERE category = 'anettrace.flow'
                         ORDER BY name
@@ -1377,11 +1307,8 @@ int main(void) {
             self.assertEqual(row.dur, flow["end_ts"] - flow["start_ts"])
             for key in ("tx_bytes", "rx_bytes", "tx_packets", "rx_packets"):
                 self.assertEqual(getattr(row, key), flow[key])
-            self.assertEqual(row.owner_tid, owner["owner_tid"])
-            self.assertEqual(row.local_addr, "10.0.0.2")
-            self.assertEqual(row.local_port, flow["local_port"])
-            self.assertEqual(row.remote_addr, flow["remote_addr"])
-            self.assertEqual(row.remote_port, flow["remote_port"])
+            self.assertEqual(row.src, f"10.0.0.2:{flow['local_port']}")
+            self.assertEqual(row.dst, f"{flow['remote_addr']}:{flow['remote_port']}")
             self.assertEqual(row.end_reason, flow["end_reason"])
             self.assertEqual(bool(row.incomplete), flow["incomplete"])
 
@@ -1423,7 +1350,7 @@ int main(void) {
         records = MODULE.read_records(
             ROOT / "tests" / "fixtures" / "connect-diagnostics-events.jsonl"
         )
-        encoded = MODULE.PerfettoExporter(records).serialize()
+        encoded = MODULE.PerfettoExporter(records, trace_detail=True).serialize()
         with TemporaryDirectory(prefix="anettrace-connect-") as directory:
             trace_path = Path(directory) / "connect.pftrace"
             trace_path.write_bytes(encoded)

@@ -451,6 +451,18 @@ static __always_inline u8 get_func_status(bpf_args_t *args, u16 func)
 	return args->trace_status[idx];
 }
 
+static __always_inline bool func_is_silent(bpf_args_t *args, u16 func)
+{
+	u32 idx = func >> 3;
+	u8 mask = 1U << (func & 7);
+
+	asm volatile("" : "+r"(idx));
+	if (idx >= sizeof(args->trace_silent))
+		return false;
+
+	return !!(args->trace_silent[idx] & mask);
+}
+
 static inline bool func_is_free(u8 status)
 {
 	return status & (FUNC_STATUS_FREE | FUNC_STATUS_CFREE);
@@ -746,7 +758,8 @@ static __always_inline void perfetto_record_submission(context_info_t *info, u16
 	if (!info->args->ready || !info->args->perfetto || info->is_return || !info->skb)
 		return;
 	if (func != INDEX_tcp_skb_entail && func != INDEX_skb_entail &&
-	    func != INDEX_udp_send_skb && func != INDEX_udp_v6_send_skb)
+	    func != INDEX_udp_send_skb && func != INDEX_udp_v6_send_skb &&
+	    func != INDEX_ip_output && func != INDEX_ip6_output)
 		return;
 	task = bpf_get_current_pid_tgid();
 	io = bpf_map_lookup_elem(&m_perfetto_io, &task);
@@ -922,6 +935,8 @@ static __attribute__((noinline)) int perfetto_handle_owner(
 
 	if (skb) {
 		if (!perfetto_packet_supported(&event->pkt))
+			return -1;
+		if (icmp && args->perfetto_skip_icmp)
 			return -1;
 		if (args->rx_context && args->uid_enabled && !args->pid &&
 		    direction == PACKET_DIRECTION_RX) {
@@ -1406,6 +1421,9 @@ static inline int default_handle_entry(context_info_t *info)
 	info->e = (void *)storage;
 	err = handle_entry(info);
 	if (!err) {
+		if (info->args->perfetto &&
+		    func_is_silent(info->args, info->func))
+			return 1;
 #if defined(__F_INIT_EVENT) && defined(__F_OUTPUT_WHOLE)
 		do_event_output(info, sizeof(*storage));
 #else
@@ -2382,8 +2400,10 @@ int TRACE_RET_NAME(sk_alloc)(struct pt_regs *ctx)
 	event->event.owner_valid = 1;
 	bpf_get_current_comm(event->event.task, sizeof(event->event.task));
 	event->start_ts = *start_ts;
-	EVENT_OUTPUT_PTR(ctx, event, sizeof(*event));
-	args->event_count++;
+	if (!func_is_silent(args, INDEX_sk_alloc)) {
+		EVENT_OUTPUT_PTR(ctx, event, sizeof(*event));
+		args->event_count++;
+	}
 out:
 	bpf_map_delete_elem(&m_socket_create_start, &pid_tgid);
 	return 0;

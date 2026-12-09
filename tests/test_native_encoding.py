@@ -11,6 +11,7 @@ class NativeEncodingTests(unittest.TestCase):
         source = helpers.EXPORT.read_text()
         code = r'''
 #include <assert.h>
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
 static unsigned allocations;
 static void *counted_realloc(void *p, size_t size) { allocations++; return realloc(p,size); }
 #define realloc counted_realloc
@@ -18,14 +19,24 @@ static void *counted_realloc(void *p, size_t size) { allocations++; return reall
         start = source.index("struct proto_buffer {")
         code += source[start:source.index("\n};", start) + 3]
         code += source[source.index("static void proto_free("):source.index("static void native_packet_queue_free(")]
+        ann_start = source.index("static const char *const native_interned_annotations[] = {")
+        code += source[ann_start:source.index("\n};", ann_start) + 3]
+        code += helpers.function(source, "native_annotation_iid")
         code += helpers.function(source, "native_annotation_string")
         result = self.run_source(code, r'''
 unsigned char storage[512];
 struct proto_buffer event={.data=storage,.capacity=sizeof(storage)};
+/* Non-interned key falls back to literal string field 10. */
 native_annotation_string(&event,"id","abc");
 const unsigned char expected[]={0x22,9,0x52,2,'i','d',0x32,3,'a','b','c'};
 assert(event.size==sizeof(expected));
 assert(!memcmp(event.data,expected,sizeof(expected)));
+/* Interned key ("pkt" = iid 1) encodes field 1 varint instead of key string. */
+event.size=0;
+native_annotation_string(&event,"pkt","abc");
+const unsigned char expected_iid[]={0x22,7,0x08,1,0x32,3,'a','b','c'};
+assert(event.size==sizeof(expected_iid));
+assert(!memcmp(event.data,expected_iid,sizeof(expected_iid)));
 native_annotation_string(&event,"empty",NULL);
 char large[301]; memset(large,'v',300); large[300]=0;
 native_annotation_string(&event,"large",large);

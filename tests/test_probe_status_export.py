@@ -61,8 +61,10 @@ static bool native_failed, native_sequence_started;
 static pthread_mutex_t export_lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t rx_context_lock=PTHREAD_MUTEX_INITIALIZER;
 static struct { u64 replayed, expired, capacity_dropped, unresolved; } rx_context;
-static struct { struct { bool trace_tags; } args;
+static struct { struct { bool trace_tags, trace_detail, socket_overview; } args;
     struct { bool rx_context; } bpf_args; } trace_ctx;
+static u64 native_category_iid(const char *cat) { (void)cat; return 0; }
+static u64 native_annotation_iid(const char *name) { (void)name; return 0; }
 static u64 exported_events, lost_events, queue_lost_events, capture_end_ns;
 static int fixed_clock_gettime(clockid_t clock, struct timespec *value) {
     (void)clock; value->tv_sec=20; value->tv_nsec=0; return 0;

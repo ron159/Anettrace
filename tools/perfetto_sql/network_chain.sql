@@ -15,27 +15,32 @@ events AS (
     CAST(EXTRACT_ARG(s.arg_set_id, 'debug.cpu') AS INT) AS cpu,
     EXTRACT_ARG(s.arg_set_id, 'debug.stage') AS stage,
     EXTRACT_ARG(s.arg_set_id, 'debug.flow_id') AS flow_id,
-    EXTRACT_ARG(s.arg_set_id, 'debug.flow_tag') AS flow_tag,
-    COALESCE(EXTRACT_ARG(s.arg_set_id, 'debug.socket_id'),
+    COALESCE(EXTRACT_ARG(s.arg_set_id, 'debug.flow'),
+             EXTRACT_ARG(s.arg_set_id, 'debug.flow_tag')) AS flow_tag,
+    COALESCE(EXTRACT_ARG(s.arg_set_id, 'debug.sock'),
+             EXTRACT_ARG(s.arg_set_id, 'debug.socket_id'),
              EXTRACT_ARG(s.arg_set_id, 'debug.owner_socket_id'),
              EXTRACT_ARG(s.arg_set_id, 'debug.socket_instance_id')) AS socket_id,
-    EXTRACT_ARG(s.arg_set_id, 'debug.packet_id') AS packet_id,
+    COALESCE(EXTRACT_ARG(s.arg_set_id, 'debug.pkt'),
+             EXTRACT_ARG(s.arg_set_id, 'debug.packet_id')) AS packet_id,
     EXTRACT_ARG(s.arg_set_id, 'debug.io_id') AS io_id,
-    EXTRACT_ARG(s.arg_set_id, 'debug.call_id') AS call_id,
+    COALESCE(EXTRACT_ARG(s.arg_set_id, 'debug.call'),
+             EXTRACT_ARG(s.arg_set_id, 'debug.call_id')) AS call_id,
     EXTRACT_ARG(s.arg_set_id, 'debug.handoff_id') AS handoff_id,
-    EXTRACT_ARG(s.arg_set_id, 'debug.direction') AS direction,
+    COALESCE(EXTRACT_ARG(s.arg_set_id, 'debug.dir'),
+             EXTRACT_ARG(s.arg_set_id, 'debug.direction')) AS direction,
     EXTRACT_ARG(s.arg_set_id, 'debug.evidence') AS evidence,
     EXTRACT_ARG(s.arg_set_id, 'debug.association') AS association,
     EXTRACT_ARG(s.arg_set_id, 'debug.packet_association') AS packet_association,
     CAST(EXTRACT_ARG(s.arg_set_id, 'debug.result') AS INT) AS result,
     CAST(EXTRACT_ARG(s.arg_set_id, 'debug.bytes') AS INT) AS bytes,
-    CAST(EXTRACT_ARG(s.arg_set_id, 'debug.error') AS INT) AS error,
+    EXTRACT_ARG(s.arg_set_id, 'debug.error') AS error,
     EXTRACT_ARG(s.arg_set_id, 'debug.incomplete') AS incomplete
   FROM slice s
   LEFT JOIN track tr ON tr.id = s.track_id
   LEFT JOIN thread_track tt ON tt.id = s.track_id
   LEFT JOIN thread t ON t.utid = tt.utid
-  -- Network syscalls are on a child track below the actual application thread.
+  -- Network events live on a child track below the actual application thread.
   LEFT JOIN thread_track ptt ON ptt.id = tr.parent_id
   LEFT JOIN thread pt ON pt.utid = ptt.utid
   WHERE s.category GLOB 'anettrace*'
@@ -91,6 +96,6 @@ WHERE e.id IN (SELECT id FROM linked)
    OR (e.flow_id IN (SELECT flow_id FROM selected_flows)
        AND e.category IN ('anettrace.flow', 'anettrace.socket.flow'))
    OR (e.socket_id IN (SELECT socket_id FROM selected_sockets)
-       AND (e.name IN ('socket allocation', 'socket lifetime')
+       AND (e.name IN ('socket allocation', 'sock alloc', 'socket lifetime')
             OR e.category IN ('anettrace.socket.state', 'anettrace.connect')))
 ORDER BY e.ts, e.id;

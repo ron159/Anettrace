@@ -21,13 +21,15 @@ arg_config_t config = {
 	.name = "anettrace",
 	.summary = "a tool to trace skb in kernel and diagnose network problem",
 	.desc = "Perfetto network trace modes:\n"
-		"  Compact (default): socket lifecycle, application send/recv and key packets.\n"
-		"  Tags (--trace-tags): socket creation, application calls and key packets; no arrows.\n"
-		"  Detailed (--trace-detail): available registered network probes; defaults to all.\n"
+		"  Tags (--trace-tags): minimal TCP/UDP(DNS) app entry/exit, TX driver handoff\n"
+		"    (dev_hard_start_xmit) and RX arrival/app-copy; no arrows or extra tracks.\n"
+		"  Compact (default): app calls, TX/RX boundaries, TCP state bars, drops/retrans.\n"
+		"  Detailed (--trace-detail): full registered network stack probes incl. ICMP.\n"
 		"    Explicit --trace (JSONL only), --trace-exclude and --connect-diagnostics\n"
 		"    still constrain probe selection; this is not a full kernel call tree.\n"
 		"  --force works with any network mode; supplied filters stay active.\n"
-		"  --detail adds packet fields; --trace-profile selects system data sources.\n"
+		"  --socket-overview enables per-socket TX/RX mirror tracks (off by default).\n"
+		"  --trace-profile selects system data sources: ui (default), sched, or full.\n"
 		"\nExamples (network capture requires root; replace UID with the app UID):\n"
 		"  anettrace --capture-trace --uid 10187 --duration 10 --output compact.pftrace\n"
 		"  anettrace --capture-trace --uid 10187 --trace-detail --duration 10 --output detailed.pftrace\n"
@@ -305,6 +307,12 @@ static void do_parse_args(int argc, char *argv[])
 				"                     requires --capture-trace or --perfetto-events",
 		},
 		{
+			.lname = "socket-overview", .dest = &trace_args->socket_overview,
+			.type = OPTION_BOOL,
+			.desc = "emit per-socket TX/RX mirror tracks (off by default);\n"
+				"                     requires --capture-trace or --perfetto-events",
+		},
+		{
 			.lname = "connect-diagnostics",
 			.dest = &trace_args->connect_diagnostics,
 			.type = OPTION_BOOL,
@@ -325,7 +333,7 @@ static void do_parse_args(int argc, char *argv[])
 		{
 			.lname = "trace-profile", .dest = &trace_args->trace_profile,
 			.type = OPTION_STRING,
-			.desc = "system data sources: full (default) or sched;\n"
+			.desc = "system data sources: ui (default), sched, or full;\n"
 				"                     independent of network --trace-detail",
 		},
 		{
@@ -655,17 +663,27 @@ static void do_parse_args(int argc, char *argv[])
 		pr_err("--rx-context requires --uid without --tid/--pid\n");
 		goto err;
 	}
+	if (trace_args->socket_overview && !trace_args->capture_trace &&
+	    !trace_args->perfetto_events) {
+		pr_err("--socket-overview requires --capture-trace or --perfetto-events\n");
+		goto err;
+	}
+	if (trace_args->trace_tags && trace_args->socket_overview) {
+		pr_err("--trace-tags cannot be combined with --socket-overview\n");
+		goto err;
+	}
 	if (trace_args->capture_trace && trace_args->trace_profile &&
+	    strcmp(trace_args->trace_profile, "ui") &&
 	    strcmp(trace_args->trace_profile, "full") &&
 	    strcmp(trace_args->trace_profile, "sched")) {
-		pr_err("--trace-profile must be full or sched\n");
+		pr_err("--trace-profile must be ui, sched, or full\n");
 		goto err;
 	}
 	if (trace_args->capture_trace && !trace_args->duration)
 		trace_args->duration = 10;
 	if (trace_args->capture_trace && !trace_args->trace_profile &&
 	    !trace_args->perfetto_config)
-		trace_args->trace_profile = "full";
+		trace_args->trace_profile = "ui";
 	if (trace_args->connect_diagnostics) {
 		bpf_args->connect_diagnostics = true;
 		bpf_args->connect_syscall_nr = SYS_connect;

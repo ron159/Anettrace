@@ -16,6 +16,7 @@
 
 #include "trace.h"
 #include "analysis.h"
+#include "dropreason.h"
 #include "perfetto_export.h"
 #include "rx_context.h"
 
@@ -66,6 +67,8 @@ struct native_track {
 	u64 object;
 	enum native_track_kind kind;
 	bool active;
+	bool state_active;
+	int state;
 };
 
 struct pending_io {
@@ -457,13 +460,101 @@ static void native_write_packet(struct proto_buffer *packet)
 	native_write_packet_at(packet, 0);
 }
 
+static void native_emit_interned_data(void);
+
 static void native_sequence_packet(struct proto_buffer *packet)
 {
 	proto_uint(packet, 10, NATIVE_PACKET_SEQUENCE_ID);
 	if (!native_sequence_started) {
 		proto_uint(packet, 13, 1); /* SEQ_INCREMENTAL_STATE_CLEARED */
 		native_sequence_started = true;
+	} else {
+		proto_uint(packet, 13, 2); /* SEQ_NEEDS_INCREMENTAL_STATE */
 	}
+}
+
+static const char *const native_interned_categories[] = {
+	"anettrace.packet",
+	"anettrace.packet.drop",
+	"anettrace.syscall",
+	"anettrace.socket",
+	"anettrace.socket.state",
+	"anettrace.flow",
+	"anettrace.rx.handoff",
+	"anettrace.tx.write",
+	"anettrace.rx.read",
+	"anettrace.io.link",
+	"anettrace.socket.packet",
+	"anettrace.connect",
+	"anettrace.metadata",
+};
+
+static const char *const native_interned_annotations[] = {
+	"pkt", "flow", "sock", "call", "dir", "dev", "src", "dst",
+	"len", "copy", "ip_id", "seq", "ack", "flags", "dns_id", "icmp",
+	"drop_reason", "drop_location_id", "fd", "bytes", "error", "req",
+	"dur_us", "incomplete", "start_clipped", "result", "stage",
+	"skb_id", "flow_id", "io_id", "cpu", "uid", "owner_tid",
+	"owner_tgid", "owner_uid", "netns", "mark", "state", "wqlen",
+	"rqlen", "packets_out", "retrans_out", "snd_una", "qdisc_qlen",
+	"netdev_queue_state", "qdisc_flags", "qdisc_last_update_jiffies",
+	"wakeup_status", "waking_ts_ns", "wakeup_ts_ns", "run_start_ts_ns",
+	"waking_cpu", "run_cpu", "waking_context", "waker_tid", "waker_tgid",
+	"waker_task", "source_tid", "source_tgid", "source_ts_ns",
+	"source_track_uuid", "navigation_id", "reset_reason", "first_rtt_us",
+	"last_rtt_us", "proto_l4", "count", "event_count", "exported_events",
+	"lost_events", "probe", "status", "reason", "coverage",
+	"packet_id", "socket_id", "call_id", "flow_tag",
+};
+
+static u64 native_category_iid(const char *category)
+{
+	size_t i;
+
+	if (!category)
+		return 0;
+	for (i = 0; i < ARRAY_SIZE(native_interned_categories); i++)
+		if (!strcmp(native_interned_categories[i], category))
+			return i + 1;
+	return 0;
+}
+
+static u64 native_annotation_iid(const char *name)
+{
+	size_t i;
+
+	if (!name)
+		return 0;
+	for (i = 0; i < ARRAY_SIZE(native_interned_annotations); i++)
+		if (!strcmp(native_interned_annotations[i], name))
+			return i + 1;
+	return 0;
+}
+
+static void native_emit_interned_data(void)
+{
+	struct proto_buffer packet = {}, interned = {}, entry = {};
+	size_t i;
+
+	if (!native_file)
+		return;
+	native_sequence_packet(&packet);
+	for (i = 0; i < ARRAY_SIZE(native_interned_categories); i++) {
+		proto_uint(&entry, 1, i + 1);
+		proto_string(&entry, 2, native_interned_categories[i]);
+		proto_message(&interned, 1, &entry); /* event_categories */
+		proto_free(&entry);
+	}
+	for (i = 0; i < ARRAY_SIZE(native_interned_annotations); i++) {
+		proto_uint(&entry, 1, i + 1);
+		proto_string(&entry, 2, native_interned_annotations[i]);
+		proto_message(&interned, 3, &entry); /* debug_annotation_names */
+		proto_free(&entry);
+	}
+	proto_message(&packet, 12, &interned); /* TracePacket.interned_data */
+	native_write_packet(&packet);
+	proto_free(&interned);
+	proto_free(&packet);
 }
 
 static u64 native_uuid(const char *kind, u64 first, u64 second)
@@ -579,6 +670,28 @@ static struct native_track *native_thread_track(u32 tgid, u32 tid,
 	if (track)
 		native_descriptor(uuid, task, parent_uuid, NATIVE_TRACK_THREAD,
 				  tgid, tid);
+	return track;
+}
+
+static struct native_track *native_thread_net_track(u32 tgid, u32 tid,
+						    const char *task)
+{
+	u64 uuid = native_uuid("net-thread", tgid, tid);
+	struct native_track *track = native_find_track(uuid);
+	struct native_track *thread;
+	u64 parent_uuid;
+
+	if (track)
+		return track;
+	thread = native_thread_track(tgid, tid, task);
+	if (!thread)
+		return NULL;
+	parent_uuid = thread->uuid;
+	track = native_add_track(uuid, ((u64)tgid << 32) | tid,
+				 NATIVE_TRACK_SYSCALL);
+	if (track)
+		native_descriptor(uuid, "Network", parent_uuid,
+				  NATIVE_TRACK_SYSCALL, tgid, tid);
 	return track;
 }
 
@@ -848,15 +961,99 @@ static const char *tcp_state_name(int state)
 	return names[state];
 }
 
+static void format_tcp_flags(u8 flags, char *out, size_t size)
+{
+	size_t pos = 0;
+
+	if (!size)
+		return;
+	if (flags & TCP_FLAGS_SYN && pos + 1 < size)
+		out[pos++] = 'S';
+	if (flags & TCP_FLAGS_FIN && pos + 1 < size)
+		out[pos++] = 'F';
+	if (flags & TCP_FLAGS_RST && pos + 1 < size)
+		out[pos++] = 'R';
+	if (flags & TCP_FLAGS_PSH && pos + 1 < size)
+		out[pos++] = 'P';
+	if (flags & TCP_FLAGS_ACK && pos + 1 < size)
+		out[pos++] = 'A';
+	if (!pos && pos + 1 < size)
+		out[pos++] = '.';
+	out[pos] = '\0';
+}
+
+static void format_endpoint(const char *addr, u16 port, char *out, size_t size)
+{
+	if (!addr || !addr[0]) {
+		out[0] = '\0';
+		return;
+	}
+	if (!port) {
+		snprintf(out, size, "%s", addr);
+	} else if (strchr(addr, ':')) {
+		snprintf(out, size, "[%s]:%u", addr, (unsigned int)port);
+	} else {
+		snprintf(out, size, "%s:%u", addr, (unsigned int)port);
+	}
+}
+
+static void format_errno_short(u64 err, char *out, size_t size)
+{
+	const char *name = NULL;
+
+	switch (err) {
+	case EAGAIN: name = "EAGAIN"; break;
+	case EINPROGRESS: name = "EINPROGRESS"; break;
+	case EINTR: name = "EINTR"; break;
+	case ECONNREFUSED: name = "ECONNREFUSED"; break;
+	case ECONNRESET: name = "ECONNRESET"; break;
+	case ETIMEDOUT: name = "ETIMEDOUT"; break;
+	case EPIPE: name = "EPIPE"; break;
+	case ENETUNREACH: name = "ENETUNREACH"; break;
+	case EHOSTUNREACH: name = "EHOSTUNREACH"; break;
+	case ENOTCONN: name = "ENOTCONN"; break;
+	case ECONNABORTED: name = "ECONNABORTED"; break;
+	case EMSGSIZE: name = "EMSGSIZE"; break;
+	default: break;
+	}
+	if (name)
+		snprintf(out, size, "%s", name);
+	else
+		snprintf(out, size, "-%llu", (unsigned long long)err);
+}
+
+static void format_drop_reason(u32 reason, char *out, size_t size)
+{
+	const char *raw = get_drop_reason((int)reason);
+
+	if (raw && raw[0]) {
+		const char *prefix = "SKB_DROP_REASON_";
+		size_t plen = strlen(prefix);
+
+		if (!strncmp(raw, prefix, plen))
+			raw += plen;
+		snprintf(out, size, "%s", raw);
+	} else {
+		snprintf(out, size, "reason=%u", reason);
+	}
+}
+
 static void native_event_start(struct proto_buffer *event, u32 type, u64 uuid,
 			       const char *name, const char *category)
 {
+	u64 cat_iid;
+
 	proto_uint(event, 9, type);
 	proto_uint(event, 11, uuid);
 	if (name && name[0])
 		proto_string(event, 23, name);
-	if (category && category[0])
-		proto_string(event, 22, category);
+	if (category && category[0]) {
+		cat_iid = native_category_iid(category);
+		if (cat_iid)
+			proto_uint(event, 3, cat_iid); /* category_iids */
+		else
+			proto_string(event, 22, category);
+	}
 }
 
 static void native_event_flow(struct proto_buffer *event, u64 flow_id,
@@ -879,19 +1076,30 @@ static void native_annotation_string(struct proto_buffer *event,
 				     const char *name, const char *value)
 {
 	const char *text = value ?: "";
-	size_t name_size = strlen(name), value_size = strlen(text);
-	size_t size = 4 + name_size + value_size;
+	u64 name_iid = native_annotation_iid(name);
+	size_t value_size = strlen(text);
+	size_t size = 2 + value_size; /* tag(6,2) + len varint + bytes */
 
-	for (size_t n = name_size; n >= 128; n >>= 7)
-		size++;
 	for (size_t n = value_size; n >= 128; n >>= 7)
 		size++;
-	/* Write the same nested message directly into the event. Each annotation
-	 * used to allocate, copy and free a separate protobuf buffer. */
-	proto_tag(event, 4, 2);
-	proto_varint(event, size);
-	proto_string(event, 10, name);
-	proto_string(event, 6, text);
+	if (name_iid) {
+		size += 2; /* tag(1,0) + iid varint */
+		for (u64 n = name_iid; n >= 128; n >>= 7)
+			size++;
+		proto_tag(event, 4, 2);
+		proto_varint(event, size);
+		proto_uint(event, 1, name_iid); /* DebugAnnotation.name_iid */
+		proto_string(event, 6, text);
+	} else {
+		size_t name_size = strlen(name);
+		size += 2 + name_size;
+		for (size_t n = name_size; n >= 128; n >>= 7)
+			size++;
+		proto_tag(event, 4, 2);
+		proto_varint(event, size);
+		proto_string(event, 10, name);
+		proto_string(event, 6, text);
+	}
 }
 
 static void native_annotation_uint(struct proto_buffer *event,
@@ -1305,9 +1513,7 @@ static struct native_track *native_flow_track(struct flow_state *flow)
 
 static void flow_link_socket(struct flow_state *flow, u64 timestamp_ns)
 {
-	struct proto_buffer event = {};
-	struct native_track *socket;
-	char tag[16], name[64], task[64];
+	char tag[16], task[64];
 
 	if (!flow->socket_id || flow->linked_socket_id == flow->socket_id)
 		return;
@@ -1323,30 +1529,13 @@ static void flow_link_socket(struct flow_state *flow, u64 timestamp_ns)
 			"\"task\":\"%s\",\"evidence\":\"socket_instance\"}\n",
 			PERFETTO_SCHEMA, timestamp_ns, flow->socket_id, flow->id, tag,
 			flow->owner_tid, flow->owner_tgid, flow->owner_uid, task);
-	if (!native_file || trace_ctx.args.trace_tags)
-		return;
-	socket = native_socket_track(flow->socket_id,
-		flow->owner_valid ? flow->owner_tgid : 0,
-		flow->owner_valid ? flow->task : NULL);
-	if (!socket)
-		return;
-	snprintf(name, sizeof(name), "socket associated · %s", tag);
-	native_event_start(&event, 3, socket->uuid, name, "anettrace.socket.flow");
-	native_event_flow(&event, flow->socket_id, false);
-	native_event_flow(&event, flow->id, false);
-	native_annotation_id(&event, "socket_id", flow->socket_id);
-	native_annotation_id(&event, "flow_id", flow->id);
-	native_annotation_string(&event, "flow_tag", tag);
-	native_annotation_string(&event, "evidence", "socket_instance");
-	native_event_write(timestamp_ns, &event);
-	proto_free(&event);
 }
 
 static void flow_emit_start(struct flow_state *flow)
 {
 	struct native_track *track;
 	struct proto_buffer event = {};
-	char tag[16], task[64];
+	char tag[16], task[64], src[96], dst[96];
 
 	format_flow_label(flow, tag, sizeof(tag));
 	json_escape(flow->task, task, sizeof(task));
@@ -1366,29 +1555,26 @@ static void flow_emit_start(struct flow_state *flow)
 			flow->owner_tgid, flow->owner_uid, task, flow->local_addr,
 			flow->local_port, flow->remote_addr, flow->remote_port,
 			flow->netns, flow->tuple_id);
-	if (!native_file || trace_ctx.args.trace_tags)
+	/* Only emit separate per-flow tracks in Detailed mode. In L1/L2, TCP
+	 * socket tracks carry state duration slices directly. */
+	if (!native_file || !trace_ctx.args.trace_detail)
 		return;
 	track = native_flow_track(flow);
 	if (!track)
 		return;
 	flow->native_track_uuid = track->uuid;
+	format_endpoint(flow->local_addr, flow->local_port, src, sizeof(src));
+	format_endpoint(flow->remote_addr, flow->remote_port, dst, sizeof(dst));
 	native_event_start(&event, 1, track->uuid, tag, "anettrace.flow");
 	native_event_flow(&event, flow->id, false);
 	native_event_correlation(&event, flow->id);
+	native_annotation_string(&event, "flow", tag);
 	native_annotation_id(&event, "flow_id", flow->id);
-	native_annotation_string(&event, "flow_tag", tag);
-	native_annotation_string(&event, "protocol", flow_protocol_name(flow));
-	native_annotation_uint(&event, "netns", flow->netns);
-	native_annotation_id(&event, "tuple_id", flow->tuple_id);
-	native_annotation_string(&event, "start_reason", "first_observed");
-	native_annotation_id(&event, "socket_id", flow->socket_id);
-	native_annotation_uint(&event, "owner_tid", flow->owner_tid);
-	native_annotation_uint(&event, "owner_tgid", flow->owner_tgid);
+	if (flow->socket_id)
+		native_annotation_id(&event, "sock", flow->socket_id);
+	native_annotation_string(&event, "src", src);
+	native_annotation_string(&event, "dst", dst);
 	native_annotation_uint(&event, "owner_uid", flow->owner_uid);
-	native_annotation_string(&event, "local_addr", flow->local_addr);
-	native_annotation_uint(&event, "local_port", flow->local_port);
-	native_annotation_string(&event, "remote_addr", flow->remote_addr);
-	native_annotation_uint(&event, "remote_port", flow->remote_port);
 	native_event_write(flow->first_ts, &event);
 	proto_free(&event);
 }
@@ -1431,30 +1617,23 @@ static void flow_finish(struct flow_state *flow, u64 end_ts,
 			flow->owner_tgid, flow->owner_uid, task, flow->local_addr,
 			flow->local_port, flow->remote_addr, flow->remote_port,
 			reason, incomplete ? "true" : "false");
-	if (native_file && flow->native_track_uuid && !trace_ctx.args.trace_tags) {
+	if (native_file && flow->native_track_uuid && trace_ctx.args.trace_detail) {
 		native_event_start(&event, 2, flow->native_track_uuid, NULL,
 				   "anettrace.flow");
 		native_event_flow(&event, flow->id, true);
-		native_event_correlation(&event, flow->id);
-		native_annotation_id(&event, "flow_id", flow->id);
-		native_annotation_string(&event, "protocol",
-					 flow_protocol_name(flow));
-		native_annotation_id(&event, "socket_id", flow->socket_id);
-		native_annotation_string(&event, "byte_scope", "application_payload");
-		native_annotation_uint(&event, "duration_ns", duration);
-		native_annotation_uint(&event, "tx_bytes", flow->tx_bytes);
-		native_annotation_uint(&event, "rx_bytes", flow->rx_bytes);
-		native_annotation_uint(&event, "tx_packets", flow->tx_packets);
-		native_annotation_uint(&event, "rx_packets", flow->rx_packets);
-		native_annotation_uint(&event, "owner_tid", flow->owner_tid);
-		native_annotation_uint(&event, "owner_tgid", flow->owner_tgid);
-		native_annotation_uint(&event, "owner_uid", flow->owner_uid);
-		native_annotation_string(&event, "local_addr", flow->local_addr);
-		native_annotation_uint(&event, "local_port", flow->local_port);
-		native_annotation_string(&event, "remote_addr", flow->remote_addr);
-		native_annotation_uint(&event, "remote_port", flow->remote_port);
-		native_annotation_string(&event, "end_reason", reason);
-		native_annotation_bool(&event, "incomplete", incomplete);
+		native_annotation_uint(&event, "dur_us", duration / 1000);
+		if (flow->tx_bytes)
+			native_annotation_uint(&event, "tx_bytes", flow->tx_bytes);
+		if (flow->rx_bytes)
+			native_annotation_uint(&event, "rx_bytes", flow->rx_bytes);
+		if (flow->tx_packets)
+			native_annotation_uint(&event, "tx_packets", flow->tx_packets);
+		if (flow->rx_packets)
+			native_annotation_uint(&event, "rx_packets", flow->rx_packets);
+		if (reason && reason[0])
+			native_annotation_string(&event, "end_reason", reason);
+		if (incomplete)
+			native_annotation_bool(&event, "incomplete", true);
 		native_event_write(end_ts, &event);
 		proto_free(&event);
 	}
@@ -1543,14 +1722,12 @@ static bool flow_packet_anchor(const trace_t *trace, u8 protocol, u8 direction)
 	if (protocol != IPPROTO_TCP && protocol != IPPROTO_UDP)
 		return false;
 	if (direction == PACKET_DIRECTION_TX) {
-		if (protocol == IPPROTO_TCP) {
-			if (trace_ctx.args.trace_detail ||
-			    trace_ctx.args.connect_diagnostics)
-				return !strcmp(trace->name, "__tcp_transmit_skb");
-			return !strcmp(trace->name, "ip_output") ||
-			       !strcmp(trace->name, "ip6_output");
-		}
-		return !strcmp(trace->name, "ip_output") ||
+		if (trace_ctx.args.connect_diagnostics && protocol == IPPROTO_TCP)
+			return !strcmp(trace->name, "__tcp_transmit_skb");
+		if (trace_ctx.args.trace_detail && protocol == IPPROTO_TCP)
+			return !strcmp(trace->name, "__tcp_transmit_skb");
+		return !strcmp(trace->name, "dev_hard_start_xmit") ||
+		       !strcmp(trace->name, "ip_output") ||
 		       !strcmp(trace->name, "ip6_output");
 	}
 	if (direction == PACKET_DIRECTION_RX) {
@@ -1723,39 +1900,19 @@ static void pending_io_emit_start(struct pending_io *pending, trace_t *trace,
 			pending->cpu, pending->tid, pending->tgid, pending->uid,
 			task, pending->owner_tid, pending->owner_tgid,
 			pending->owner_uid, pending->io_id, call_id);
-	if (native_file && pending->native_track_uuid && !trace_ctx.args.trace_tags) {
-		/* A distinct per-call bridge connects socket lifetime to this I/O;
-		 * packet arrows remain scoped to their individual skb identities. */
-		struct native_track *socket = pending->socket_id ?
-			native_socket_track(pending->socket_id, pending->tgid, pending->task) : NULL;
-		if (socket) {
-			snprintf(name, sizeof(name), "socket I/O%s%s", tag[0] ? " · " : "", tag);
-			native_event_start(&event, 3, socket->uuid, name, "anettrace.socket.io");
-			native_event_flow(&event, pending->socket_id, false);
-			native_event_flow(&event, pending->io_id, false);
-			native_annotation_id(&event, "socket_id", pending->socket_id);
-			native_annotation_id(&event, "flow_id", pending->flow_id);
-			native_annotation_string(&event, "flow_tag", tag);
-			native_annotation_id(&event, "io_id", pending->io_id);
-			native_annotation_id(&event, "call_id", call_id);
-			native_annotation_string(&event, "evidence", "protocol_call_socket");
-			native_event_write(pending->start_ts, &event);
-			proto_free(&event);
-		}
+	if (native_file && pending->native_track_uuid && trace_ctx.args.trace_detail) {
 		snprintf(name, sizeof(name), "%s%s%s", tag, tag[0] ? " · " : "", stage);
 		native_event_start(&event, 1, pending->native_track_uuid, name,
 				   category);
 		native_event_flow(&event, pending->io_id, false);
 		native_event_flow(&event, call_id, false);
 		native_annotation_id(&event, "io_id", pending->io_id);
-		native_annotation_id(&event, "call_id", call_id);
-		native_annotation_id(&event, "socket_id", pending->socket_id);
-		native_annotation_id(&event, "flow_id", pending->flow_id);
-		native_annotation_string(&event, "flow_tag", tag);
-		native_annotation_string(&event, "protocol",
-					 protocol);
-		native_annotation_uint(&event, "cpu", pending->cpu);
-		native_annotation_uint(&event, "owner_uid", pending->owner_uid);
+		if (call_id)
+			native_annotation_id(&event, "call", call_id);
+		if (pending->socket_id)
+			native_annotation_id(&event, "sock", pending->socket_id);
+		if (tag[0])
+			native_annotation_string(&event, "flow", tag);
 		native_event_write(pending->start_ts, &event);
 		proto_free(&event);
 	}
@@ -1831,23 +1988,25 @@ static void pending_io_finish(struct pending_io *pending, u64 timestamp_ns,
 			incomplete ? "true" : "false", pending->io_id, call_id,
 			pending->flow_ambiguous ? "multiple_flows" :
 			(pending->flow_id ? "associated" : "unassociated"));
-	if (native_file && pending->native_track_uuid && !trace_ctx.args.trace_tags) {
+	if (native_file && pending->native_track_uuid && trace_ctx.args.trace_detail) {
 		native_event_start(&event, 2, pending->native_track_uuid, NULL,
 				   category);
-		native_annotation_id(&event, "io_id", pending->io_id);
-		native_annotation_string(&event, "association", pending->flow_ambiguous ?
-			"multiple_flows" : (pending->flow_id ? "associated" : "unassociated"));
-		native_annotation_id(&event, "flow_id", pending->flow_id);
 		if (!incomplete) {
-			native_annotation_uint(&event, "bytes", bytes);
-			native_annotation_uint(&event, "error", error);
+			if (bytes)
+				native_annotation_uint(&event, "bytes", bytes);
+			if (error) {
+				char errbuf[24];
+				format_errno_short(error, errbuf, sizeof(errbuf));
+				native_annotation_string(&event, "error", errbuf);
+			}
+		} else {
+			native_annotation_bool(&event, "incomplete", true);
 		}
-		native_annotation_bool(&event, "incomplete", incomplete);
 		native_event_write(timestamp_ns, &event);
 		proto_free(&event);
 	}
-	/* The BEGIN may predate discovery of a UDP peer. An independent event
-	 * exposes final associations without duplicate BEGIN/END argument keys. */
+	/* The BEGIN may predate discovery of a UDP peer. Keep JSONL io_complete
+	 * for offline tools; native Perfetto avoids duplicate glue instants. */
 	const char *association = pending->flow_ambiguous ? "multiple_flows" :
 		(pending->flow_id ? "associated" : "unassociated");
 	if (export_file)
@@ -1861,31 +2020,7 @@ static void pending_io_finish(struct pending_io *pending, u64 timestamp_ns,
 			pending->socket_id, pending->flow_id, tag, pending->tid, pending->tgid,
 			pending->tx ? "tx" : "rx", result, bytes, error,
 			incomplete ? "true" : "false", association);
-	if (native_file && pending->native_track_uuid && !trace_ctx.args.trace_tags) {
-		snprintf(name, sizeof(name), "%s%s%s completed", tag, tag[0] ? " · " : "",
-			 pending->tx ? "write" : "read");
-		native_event_start(&event, 3, pending->native_track_uuid, name,
-				   "anettrace.io.complete");
-		native_event_flow(&event, pending->io_id, true);
-		native_event_flow(&event, call_id, false);
-		native_annotation_id(&event, "io_id", pending->io_id);
-		native_annotation_id(&event, "call_id", call_id);
-		native_annotation_id(&event, "socket_id", pending->socket_id);
-		native_annotation_id(&event, "flow_id", pending->flow_id);
-		native_annotation_string(&event, "flow_tag", tag);
-		native_annotation_string(&event, "direction", pending->tx ? "tx" : "rx");
-		native_annotation_string(&event, "association", association);
-		native_annotation_uint(&event, "tid", pending->tid);
-		native_annotation_uint(&event, "tgid", pending->tgid);
-		if (!incomplete) {
-			native_annotation_int(&event, "result", result);
-			native_annotation_uint(&event, "bytes", bytes);
-			native_annotation_uint(&event, "error", error);
-		}
-		native_annotation_bool(&event, "incomplete", incomplete);
-		native_event_write(timestamp_ns, &event);
-		proto_free(&event);
-	}
+	(void)name;
 	pending->active = false;
 }
 
@@ -1937,7 +2072,7 @@ static void pending_io_start(const detail_event_t *detail, trace_t *trace,
 	pending->owner_tgid = detail->owner_tgid;
 	pending->owner_uid = detail->owner_uid;
 	strncpy(pending->task, detail->task, sizeof(pending->task) - 1);
-	thread = native_thread_track(event->tgid, event->tid, detail->task);
+	thread = native_thread_net_track(event->tgid, event->tid, detail->task);
 	if (thread)
 		pending->native_track_uuid = thread->uuid;
 	/* An unconnected UDP socket has no peer at sendmsg entry. Wait for the
@@ -1978,6 +2113,17 @@ static void export_packet_io_link(const detail_event_t *detail, struct flow_stat
 		(flow ? flow->socket_id : 0);
 	format_known_flow_label(flow ? flow->id : 0, tag, sizeof(tag));
 
+	for (size_t i = 0; i < pending_syscall_count; i++) {
+		network_syscall_event_t *call = &pending_syscalls[i].event;
+		if (!pending_syscalls[i].active || !flow || !detail->syscall_start_ts)
+			continue;
+		if (call->tid == detail->io_tid && call->tgid == detail->io_tgid &&
+		    call->start_ts == detail->syscall_start_ts) {
+			if (call->kind != NETWORK_SYS_SENDMMSG &&
+			    call->kind != NETWORK_SYS_RECVMMSG)
+				pending_syscalls[i].flow_id = flow->id;
+		}
+	}
 	for (size_t i = 0; i < pending_io_count; i++) {
 		pending = &pending_ios[i];
 		if (!pending->active || pending->io_id != io_id || !flow)
@@ -2003,55 +2149,37 @@ static void export_packet_io_link(const detail_event_t *detail, struct flow_stat
 			detail->io_tid, detail->io_tgid,
 			detail->io_role == 1 ? "tx" : "rx", detail->io_offset, detail->io_bytes,
 			evidence);
-	/* The receive call can follow ingress by seconds, and multiple reads
-	 * (e.g. MSG_PEEK) can observe one skb. Keep each direct observation at
-	 * its own timestamp instead of assigning a single call to ingress. */
-	if (!native_file || (trace_ctx.args.trace_tags &&
-	    (event->pkt.proto_l4 != IPPROTO_UDP || !event->key_generation || !call_id ||
-	     (detail->io_role != 2 && detail->io_role != 3))))
+	/* Native Perfetto embeds call_id directly on packet / APP-RX events to
+	 * avoid stacking redundant glue triangles on the thread track. */
+	(void)link;
+	(void)thread;
+	(void)name;
+	(void)copy_label;
+}
+
+static void native_close_socket_state(struct native_track *track, u64 timestamp_ns)
+{
+	struct proto_buffer state = {};
+
+	if (!track || !track->state_active)
 		return;
-	thread = native_thread_track(detail->io_tgid, detail->io_tid, detail->task);
-	if (!thread)
-		return;
-	snprintf(name, sizeof(name), "%s%s%s", tag, tag[0] ? " · " : "",
-		detail->io_role == 1 ? "packet submitted by call" :
-		(detail->io_role == 2 ? copy_label : "packet released by receive"));
-	native_event_start(&link, 3, thread->uuid, name, "anettrace.io.link");
-	native_event_flow(&link, pkt_id, false);
-	native_event_flow(&link, io_id, false);
-	native_event_flow(&link, call_id, false);
-	native_annotation_id(&link, "packet_id", pkt_id);
-	native_annotation_string(&link, "packet_identity", identity);
-	native_annotation_uint(&link, "proto_l4", event->pkt.proto_l4);
-	native_annotation_id(&link, "io_id", io_id);
-	native_annotation_id(&link, "call_id", call_id);
-	native_annotation_id(&link, "flow_id", flow ? flow->id : 0);
-	native_annotation_id(&link, "socket_id", socket_id);
-	native_annotation_string(&link, "flow_tag", tag);
-	native_annotation_string(&link, "direction", detail->io_role == 1 ? "tx" : "rx");
-	native_annotation_uint(&link, "offset", detail->io_offset);
-	native_annotation_uint(&link, "copy_bytes", detail->io_bytes);
-	native_annotation_string(&link, "evidence", evidence);
-	native_event_write(event->pkt.ts, &link);
-	proto_free(&link);
+	native_event_start(&state, 2, track->uuid, NULL, "anettrace.socket.state");
+	native_event_write(timestamp_ns, &state);
+	proto_free(&state);
+	track->state_active = false;
+	track->state = 0;
 }
 
 static void native_close_socket(struct native_track *track, u64 timestamp_ns)
 {
-	if (!track || !track->active)
+	if (!track)
+		return;
+	native_close_socket_state(track, timestamp_ns);
+	if (!track->active)
 		return;
 	native_slice(timestamp_ns, track->uuid, 2, NULL, "anettrace.socket",
 		     track->object, true);
 	track->active = false;
-}
-
-static void native_open_socket(struct native_track *track, u64 timestamp_ns)
-{
-	if (!track || track->active)
-		return;
-	native_slice(timestamp_ns, track->uuid, 1, "socket lifetime",
-		     "anettrace.socket", track->object, false);
-	track->active = true;
 }
 
 static void native_export_socket_create(const detail_event_t *detail,
@@ -2060,39 +2188,27 @@ static void native_export_socket_create(const detail_event_t *detail,
 	const event_t *event = (const void *)detail;
 	u64 socket_id = socket_instance_id(event->key, event->key_generation);
 	u64 thread_uuid;
-	struct native_track *thread, *socket;
+	struct native_track *thread;
 	struct proto_buffer allocation = {};
 
-	thread = native_thread_track(event->tgid, event->tid, detail->task);
+	if (trace_ctx.args.trace_tags)
+		return;
+	thread = native_thread_net_track(event->tgid, event->tid, detail->task);
 	if (!thread)
 		return;
 	thread_uuid = thread->uuid;
-	socket = NULL;
-	if (!trace_ctx.args.trace_tags) {
-		socket = native_socket_track(socket_id, event->tgid, detail->task);
-		if (!socket)
-			return;
-	}
-	native_event_start(&allocation, 1, thread_uuid, "socket allocation",
+	native_event_start(&allocation, 1, thread_uuid, "sock alloc",
 			   "anettrace.socket");
-	native_event_flow(&allocation, socket_id, false);
-	native_annotation_id(&allocation, "socket_id", socket_id);
-	native_annotation_uint(&allocation, "cpu", cpu);
-	native_annotation_uint(&allocation, "uid", event->uid);
+	native_annotation_id(&allocation, "sock", socket_id);
+	if (trace_ctx.args.trace_detail) {
+		native_annotation_uint(&allocation, "cpu", cpu);
+		native_annotation_uint(&allocation, "uid", event->uid);
+	}
 	native_event_write(start_ts, &allocation);
 	proto_free(&allocation);
-	if (trace_ctx.args.trace_tags) {
-		native_event_start(&allocation, 2, thread_uuid, NULL, "anettrace.socket");
-		native_annotation_id(&allocation, "socket_id", socket_id);
-		native_event_write(event->ske.ts, &allocation);
-		proto_free(&allocation);
-		return;
-	}
-	native_slice(event->ske.ts, thread_uuid, 2, NULL, "anettrace.socket",
-		     socket_id, false);
-	if (socket->active)
-		native_close_socket(socket, start_ts);
-	native_open_socket(socket, event->ske.ts);
+	native_event_start(&allocation, 2, thread_uuid, NULL, "anettrace.socket");
+	native_event_write(event->ske.ts, &allocation);
+	proto_free(&allocation);
 }
 
 /* These fields are populated for every successfully parsed socket. TCP
@@ -2133,9 +2249,11 @@ static void native_export_socket_state(const detail_event_t *detail,
 	u64 socket_id = socket_instance_id(event->key, event->key_generation);
 	struct native_track *socket;
 	struct proto_buffer state = {};
-	char source[INET6_ADDRSTRLEN], dest[INET6_ADDRSTRLEN], name[64];
+	char source[INET6_ADDRSTRLEN], dest[INET6_ADDRSTRLEN];
+	char src[96], dst[96], name[128];
 	bool terminal = newstate == TCP_CLOSE;
 
+	(void)oldstate;
 	if (trace_ctx.args.trace_tags)
 		return;
 	socket = native_socket_track(socket_id,
@@ -2143,32 +2261,47 @@ static void native_export_socket_state(const detail_event_t *detail,
 		detail->owner_valid && detail->owner_tgid == event->tgid ? detail->task : NULL);
 	if (!socket)
 		return;
-	if (!terminal)
-		native_open_socket(socket, event->ske.ts);
+	/* Close previous TCP state bar before opening the new state bar so the
+	 * socket track renders continuous labeled duration slices instead of
+	 * isolated unlabeled triangles. */
+	native_close_socket_state(socket, event->ske.ts);
+	if (terminal) {
+		native_close_socket(socket, event->ske.ts);
+		return;
+	}
 	socket_addresses(&event->ske, source, sizeof(source), dest, sizeof(dest));
-	snprintf(name, sizeof(name), "%s -> %s", tcp_state_name(oldstate),
-		 tcp_state_name(newstate));
-	native_event_start(&state, 3, socket->uuid, name,
-			   "anettrace.socket.state");
-	native_event_flow(&state, socket_id, false);
-	native_annotation_id(&state, "socket_id", socket_id);
-	native_annotation_id(&state, "flow_id", flow_id);
+	format_endpoint(source, ntohs(event->ske.l4.min.sport), src, sizeof(src));
+	format_endpoint(dest, ntohs(event->ske.l4.min.dport), dst, sizeof(dst));
 	format_known_flow_label(flow_id, tag, sizeof(tag));
-	native_annotation_string(&state, "flow_tag", tag);
-	native_annotation_uint(&state, "old_state", oldstate);
-	native_annotation_uint(&state, "new_state", newstate);
-	native_annotation_string(&state, "saddr", source);
-	native_annotation_uint(&state, "sport", ntohs(event->ske.l4.min.sport));
-	native_annotation_string(&state, "daddr", dest);
-	native_annotation_uint(&state, "dport", ntohs(event->ske.l4.min.dport));
-	native_annotation_uint(&state, "cpu", cpu);
-	native_annotation_uint(&state, "tid", event->tid);
-	native_annotation_uint(&state, "uid", event->uid);
-	native_socket_snapshot(&state, &event->ske);
+	if (tag[0] && dst[0])
+		snprintf(name, sizeof(name), "%s · %s · %s",
+			 tcp_state_name(newstate), tag, dst);
+	else if (tag[0])
+		snprintf(name, sizeof(name), "%s · %s",
+			 tcp_state_name(newstate), tag);
+	else if (dst[0])
+		snprintf(name, sizeof(name), "%s · %s",
+			 tcp_state_name(newstate), dst);
+	else
+		snprintf(name, sizeof(name), "%s", tcp_state_name(newstate));
+	native_event_start(&state, 1, socket->uuid, name,
+			   "anettrace.socket.state");
+	native_annotation_id(&state, "sock", socket_id);
+	if (tag[0])
+		native_annotation_string(&state, "flow", tag);
+	if (src[0])
+		native_annotation_string(&state, "src", src);
+	if (dst[0])
+		native_annotation_string(&state, "dst", dst);
+	if (trace_ctx.args.trace_detail) {
+		native_annotation_uint(&state, "cpu", cpu);
+		native_annotation_uint(&state, "uid", event->uid);
+		native_socket_snapshot(&state, &event->ske);
+	}
 	native_event_write(event->ske.ts, &state);
 	proto_free(&state);
-	if (terminal)
-		native_close_socket(socket, event->ske.ts);
+	socket->state_active = true;
+	socket->state = newstate;
 }
 
 
@@ -2183,54 +2316,57 @@ static void native_export_socket_event(const detail_event_t *detail,
 	struct native_track *thread, *socket;
 	struct proto_buffer track_event = {};
 	char source[INET6_ADDRSTRLEN], dest[INET6_ADDRSTRLEN];
+	char src[96], dst[96], name[96];
 	const char *stage = trace_event_name(trace, event);
 	bool terminal = socket_trace_terminal(trace);
 
 	if (trace_ctx.args.trace_tags)
 		return;
-	thread = native_thread_track(event->tgid, event->tid, detail->task);
+	socket = native_find_track(native_uuid("socket", socket_id, 0));
+	if (terminal) {
+		native_close_socket(socket, event->ske.ts);
+		if (!trace_ctx.args.trace_detail)
+			return;
+	}
+	thread = native_thread_net_track(event->tgid, event->tid, detail->task);
 	if (!thread)
 		return;
 	thread_uuid = thread->uuid;
-	socket = native_socket_track(socket_id,
-		detail->owner_valid ? detail->owner_tgid : 0,
-		detail->owner_valid && detail->owner_tgid == event->tgid ? detail->task : NULL);
-	if (!socket)
-		return;
-	if (!terminal)
-		native_open_socket(socket, event->ske.ts);
 	socket_addresses(&event->ske, source, sizeof(source), dest, sizeof(dest));
-	native_event_start(&track_event, 3, thread_uuid, stage,
-			   "anettrace.socket");
-	native_event_flow(&track_event, socket_id, terminal);
-	native_annotation_id(&track_event, "socket_id", socket_id);
-	native_annotation_id(&track_event, "flow_id",
-			     flow_id);
+	format_endpoint(source, ntohs(event->ske.l4.min.sport), src, sizeof(src));
+	format_endpoint(dest, ntohs(event->ske.l4.min.dport), dst, sizeof(dst));
 	format_known_flow_label(flow_id, tag, sizeof(tag));
-	native_annotation_string(&track_event, "flow_tag", tag);
-	native_annotation_string(&track_event, "saddr", source);
-	native_annotation_uint(&track_event, "sport",
-			      ntohs(event->ske.l4.min.sport));
-	native_annotation_string(&track_event, "daddr", dest);
-	native_annotation_uint(&track_event, "dport",
-			      ntohs(event->ske.l4.min.dport));
-	native_annotation_uint(&track_event, "cpu", cpu);
-	native_annotation_uint(&track_event, "uid", event->uid);
-	native_annotation_string(&track_event, "direction",
-				 direction_name(detail->direction));
-	if (detail->owner_valid) {
-		native_annotation_uint(&track_event, "owner_tid",
-				       detail->owner_tid);
-		native_annotation_uint(&track_event, "owner_tgid",
-				       detail->owner_tgid);
-		native_annotation_uint(&track_event, "owner_uid",
-				       detail->owner_uid);
-		if (detail->owner_socket_key)
-			native_annotation_id(&track_event, "owner_socket_id",
-				socket_instance_id(detail->owner_socket_key,
-						   detail->owner_socket_generation));
+	if (!trace_ctx.args.trace_detail) {
+		const char *label = stage;
+		if (!strcmp(trace->name, "tcp_close"))
+			label = "CLOSE";
+		else if (!strcmp(trace->name, "tcp_retransmit_skb"))
+			label = "RETRANS";
+		else if (!strcmp(trace->name, "tcp_v4_send_reset") ||
+			 !strcmp(trace->name, "tcp_v6_send_reset") ||
+			 !strcmp(trace->name, "tcp_send_active_reset"))
+			label = "RST";
+		if (tag[0])
+			snprintf(name, sizeof(name), "%s %s", label, tag);
+		else
+			snprintf(name, sizeof(name), "%s", label);
+	} else {
+		snprintf(name, sizeof(name), "%s%s%s", tag, tag[0] ? " · " : "", stage);
 	}
-	native_socket_snapshot(&track_event, &event->ske);
+	native_event_start(&track_event, 3, thread_uuid, name,
+			   "anettrace.socket");
+	native_annotation_id(&track_event, "sock", socket_id);
+	if (tag[0])
+		native_annotation_string(&track_event, "flow", tag);
+	if (src[0])
+		native_annotation_string(&track_event, "src", src);
+	if (dst[0])
+		native_annotation_string(&track_event, "dst", dst);
+	if (trace_ctx.args.trace_detail) {
+		native_annotation_uint(&track_event, "cpu", cpu);
+		native_annotation_uint(&track_event, "uid", event->uid);
+		native_socket_snapshot(&track_event, &event->ske);
+	}
 	if ((!strcmp(trace->name, "tcp_v4_send_reset") ||
 	     !strcmp(trace->name, "tcp_v6_send_reset") ||
 	     !strcmp(trace->name, "tcp_send_active_reset")) &&
@@ -2245,8 +2381,6 @@ static void native_export_socket_event(const detail_event_t *detail,
 	}
 	native_event_write(event->ske.ts, &track_event);
 	proto_free(&track_event);
-	if (terminal)
-		native_close_socket(socket, event->ske.ts);
 }
 
 static struct native_track *native_socket_packet_track(u64 socket_id,
@@ -2313,9 +2447,7 @@ static void native_packet_overview_flush_one(void)
 			owner_tgid = flow->owner_valid ? flow->owner_tgid : 0;
 		}
 	}
-	if (trace_ctx.args.trace_tags && !pending->socket_id)
-		native_annotation_id(&pending->event, "socket_id", socket_id);
-	if (socket_id && !trace_ctx.args.trace_tags)
+	if (trace_ctx.args.socket_overview && socket_id)
 		lane = native_socket_packet_track(socket_id, owner_tgid, pending->direction);
 	if (lane) {
 		navigation_id = native_uuid("packet-navigation", ++native_navigation_serial, 0);
@@ -2325,16 +2457,16 @@ static void native_packet_overview_flush_one(void)
 		native_event_flow(&mirror, navigation_id, true);
 		proto_bytes(&mirror, pending->event.data + pending->annotation_offset,
 			    pending->annotation_size);
-		native_annotation_id(&mirror, "socket_id", socket_id);
+		native_annotation_id(&mirror, "sock", socket_id);
 		native_annotation_id(&mirror, "navigation_id", navigation_id);
 		native_annotation_uint(&mirror, "source_tid", pending->source_tid);
 		native_annotation_uint(&mirror, "source_tgid", pending->source_tgid);
 		native_annotation_uint(&mirror, "source_ts_ns", pending->timestamp_ns);
 		native_annotation_id(&mirror, "source_track_uuid", pending->source_track_uuid);
 		native_overview_emitted++;
-	} else if (!trace_ctx.args.trace_tags && ambiguous) {
+	} else if (trace_ctx.args.socket_overview && ambiguous) {
 		native_overview_ambiguous++;
-	} else if (!trace_ctx.args.trace_tags) {
+	} else if (trace_ctx.args.socket_overview) {
 		native_overview_unresolved++;
 	}
 	/* Arrival order is preserved, with each mirror after its original at the
@@ -2487,6 +2619,13 @@ static void native_packet_overview_reset(void)
 	memset(native_packet_owners, 0, sizeof(native_packet_owners));
 }
 
+static bool trace_is_rx_copy(const trace_t *trace)
+{
+	return trace && (!strcmp(trace->name, "skb_copy_datagram_iter") ||
+			 !strcmp(trace->name, "skb_copy_and_csum_datagram_msg") ||
+			 !strcmp(trace->name, "skb_consume_udp"));
+}
+
 static void native_export_packet_event(const detail_event_t *detail,
 					trace_t *trace, int cpu, u32 size)
 {
@@ -2498,126 +2637,206 @@ static void native_export_packet_event(const detail_event_t *detail,
 	struct native_track *thread;
 	struct proto_buffer track_event = {};
 	char source[INET6_ADDRSTRLEN], dest[INET6_ADDRSTRLEN];
-	char flow_tag[16], id_hex[7], name[128];
+	char src[96], dst[96], flags_str[16], drop_str[64], icmp_str[64];
+	char flow_tag[16], id_hex[7], name[160];
 	u64 io_id, call_id, socket_id;
 	size_t annotation_offset, annotation_size;
 	const char *stage = trace_event_name(trace, event);
 	bool dropped = TRACE_HAS_ANALYZER(trace, drop);
 	bool terminal = packet_trace_terminal(trace);
-	bool flow_anchor = flow_packet_anchor(trace, pkt->proto_l4,
-					      detail->direction);
+	bool rx_copy = trace_is_rx_copy(trace);
+	bool detailed = trace_ctx.args.trace_detail;
 
-	native_packet_overview_observe(detail);
-	thread = native_thread_track(event->tgid, event->tid, detail->task);
+	if (trace_ctx.args.socket_overview)
+		native_packet_overview_observe(detail);
+	thread = native_thread_net_track(event->tgid, event->tid, detail->task);
 	if (!thread)
 		return;
 	packet_addresses(pkt, source, sizeof(source), dest, sizeof(dest));
 	format_packet_flow_label(flow_id, pkt, flow_tag, sizeof(flow_tag));
 	packet_submission_ids(detail, &io_id, &call_id, &socket_id);
-	snprintf(name, sizeof(name), "%s · %s", flow_tag, stage);
+	if (packet_is_icmp(pkt)) {
+		snprintf(src, sizeof(src), "%s", source);
+		snprintf(dst, sizeof(dst), "%s", dest);
+	} else {
+		format_endpoint(source, ntohs(pkt->l4.min.sport), src, sizeof(src));
+		format_endpoint(dest, ntohs(pkt->l4.min.dport), dst, sizeof(dst));
+	}
+	flags_str[0] = '\0';
+	if (pkt->proto_l4 == IPPROTO_TCP)
+		format_tcp_flags(pkt->l4.tcp.flags, flags_str, sizeof(flags_str));
+	drop_str[0] = '\0';
+	if (dropped && !strcmp(trace->name, "kfree_skb") &&
+	    size >= sizeof(detail_drop_event_t))
+		format_drop_reason(drop->reason, drop_str, sizeof(drop_str));
+
+	/* High-signal event titles so analysts can identify packets directly on
+	 * the timeline and in Perfetto search results without clicking every tag. */
+	if (dropped) {
+		if (drop_str[0])
+			snprintf(name, sizeof(name), "DROP %s %s", flow_tag, drop_str);
+		else
+			snprintf(name, sizeof(name), "DROP %s", flow_tag);
+	} else if (rx_copy && !detailed) {
+		if (detail->io_bytes)
+			snprintf(name, sizeof(name), "APP-RX %s (%uB)", flow_tag, detail->io_bytes);
+		else if (pkt->pkt_len)
+			snprintf(name, sizeof(name), "APP-RX %s (%uB)", flow_tag, pkt->pkt_len);
+		else
+			snprintf(name, sizeof(name), "APP-RX %s", flow_tag);
+	} else if (detailed) {
+		if (pkt->proto_l4 == IPPROTO_TCP)
+			snprintf(name, sizeof(name), "%s · %s [%s] seq=%u",
+				 flow_tag, stage, flags_str, pkt->l4.tcp.seq);
+		else if (pkt->proto_l4 == IPPROTO_UDP && pkt->l4.udp.dns_transaction_id_valid)
+			snprintf(name, sizeof(name), "%s · %s 0x%04x",
+				 flow_tag, stage, (unsigned int)pkt->l4.udp.dns_transaction_id);
+		else
+			snprintf(name, sizeof(name), "%s · %s", flow_tag, stage);
+	} else if (pkt->proto_l4 == IPPROTO_TCP) {
+		const char *dir_tag = detail->direction == PACKET_DIRECTION_TX ? "TX" :
+				      detail->direction == PACKET_DIRECTION_RX ? "RX" : "PKT";
+		if (pkt->proto_l3 == ETH_P_IP && pkt->ip_id_valid)
+			snprintf(name, sizeof(name), "%s %s [%s] seq=%u id=0x%04x",
+				 dir_tag, flow_tag, flags_str, pkt->l4.tcp.seq,
+				 (unsigned int)pkt->l3.ipv4.id);
+		else if (pkt->pkt_len)
+			snprintf(name, sizeof(name), "%s %s [%s] seq=%u %uB",
+				 dir_tag, flow_tag, flags_str, pkt->l4.tcp.seq,
+				 (unsigned int)pkt->pkt_len);
+		else
+			snprintf(name, sizeof(name), "%s %s [%s] seq=%u",
+				 dir_tag, flow_tag, flags_str, pkt->l4.tcp.seq);
+	} else if (pkt->proto_l4 == IPPROTO_UDP && pkt->l4.udp.dns_transaction_id_valid) {
+		const char *dir_tag = detail->direction == PACKET_DIRECTION_TX ? "TX" :
+				      detail->direction == PACKET_DIRECTION_RX ? "RX" : "PKT";
+		snprintf(name, sizeof(name), "%s %s 0x%04x",
+			 dir_tag, flow_tag, (unsigned int)pkt->l4.udp.dns_transaction_id);
+	} else if (pkt->proto_l4 == IPPROTO_UDP) {
+		const char *dir_tag = detail->direction == PACKET_DIRECTION_TX ? "TX" :
+				      detail->direction == PACKET_DIRECTION_RX ? "RX" : "PKT";
+		if (pkt->proto_l3 == ETH_P_IP && pkt->ip_id_valid && pkt->pkt_len)
+			snprintf(name, sizeof(name), "%s %s %uB id=0x%04x",
+				 dir_tag, flow_tag, (unsigned int)pkt->pkt_len,
+				 (unsigned int)pkt->l3.ipv4.id);
+		else if (pkt->pkt_len)
+			snprintf(name, sizeof(name), "%s %s %uB",
+				 dir_tag, flow_tag, (unsigned int)pkt->pkt_len);
+		else
+			snprintf(name, sizeof(name), "%s %s", dir_tag, flow_tag);
+	} else if (packet_is_icmp(pkt)) {
+		const char *dir_tag = detail->direction == PACKET_DIRECTION_TX ? "TX" :
+				      detail->direction == PACKET_DIRECTION_RX ? "RX" : "PKT";
+		if (packet_is_icmp_echo(pkt))
+			snprintf(name, sizeof(name), "%s %s t=%u id=%u seq=%u",
+				 dir_tag, flow_tag, pkt->l4.icmp.type,
+				 ntohs(pkt->l4.icmp.id), ntohs(pkt->l4.icmp.seq));
+		else
+			snprintf(name, sizeof(name), "%s %s t=%u c=%u",
+				 dir_tag, flow_tag, pkt->l4.icmp.type, pkt->l4.icmp.code);
+	} else {
+		snprintf(name, sizeof(name), "%s · %s", flow_tag, stage);
+	}
+
 	native_event_start(&track_event, 3, thread->uuid, name,
 			   dropped ? "anettrace.packet.drop" :
 			   "anettrace.packet");
-	native_event_flow(&track_event, id, terminal);
+	if (detailed)
+		native_event_flow(&track_event, id, terminal);
 	native_event_correlation(&track_event, flow_id);
 	annotation_offset = track_event.size;
-	native_annotation_string(&track_event, "stage", stage);
-	native_annotation_id(&track_event, "packet_id", id);
-	native_annotation_string(&track_event, "packet_identity", event->key_generation ?
-		"skb_instance" : "untracked_event");
-	native_annotation_id(&track_event, "skb_id",
-			     object_id("skb", event->key));
-	native_annotation_id(&track_event, "flow_id", flow_id);
-	native_annotation_string(&track_event, "flow_tag", flow_tag);
-	native_annotation_id(&track_event, "io_id", io_id);
-	native_annotation_id(&track_event, "call_id", call_id);
-	if (detail->io_role == 4)
-		native_annotation_string(&track_event, "io_evidence", "stored_submission_context");
-	if (detail->io_multiple)
-		native_annotation_string(&track_event, "submission_association", "multiple_calls");
-	native_annotation_bool(&track_event, "terminal", terminal);
-	native_annotation_bool(&track_event, "dropped", dropped);
-	native_annotation_bool(&track_event, "flow_anchor", flow_anchor);
-	native_annotation_bool(&track_event, "owner_valid", detail->owner_valid);
-	if (detail->owner_evidence)
-		native_annotation_string(&track_event, "owner_evidence",
-			detail->owner_evidence == 1 ? "direct_socket" : "same_skb_instance");
-	native_annotation_uint(&track_event, "cpu", cpu);
-	native_annotation_uint(&track_event, "uid", event->uid);
-	native_annotation_string(&track_event, "direction",
+
+	/* Compact, tcpdump-matchable fields (zero/empty values omitted). */
+	native_annotation_id(&track_event, "pkt", id);
+	if (flow_tag[0])
+		native_annotation_string(&track_event, "flow", flow_tag);
+	if (socket_id)
+		native_annotation_id(&track_event, "sock", socket_id);
+	if (call_id)
+		native_annotation_id(&track_event, "call", call_id);
+	native_annotation_string(&track_event, "dir",
 				 direction_name(detail->direction));
-	if (detail->owner_valid) {
-		native_annotation_uint(&track_event, "owner_tid",
-				       detail->owner_tid);
-		native_annotation_uint(&track_event, "owner_tgid",
-				       detail->owner_tgid);
-		native_annotation_uint(&track_event, "owner_uid",
-				       detail->owner_uid);
-		if (detail->owner_socket_key)
-			native_annotation_id(&track_event, "owner_socket_id",
-				socket_instance_id(detail->owner_socket_key,
-						   detail->owner_socket_generation));
-	}
-	native_annotation_string(&track_event, "ifname", detail->ifname);
-	native_annotation_uint(&track_event, "ifindex", detail->ifindex);
-	native_annotation_uint(&track_event, "netns", detail->netns);
-	native_annotation_uint(&track_event, "proto_l3", pkt->proto_l3);
-	native_annotation_uint(&track_event, "proto_l4", pkt->proto_l4);
-	native_annotation_string(&track_event, "saddr", source);
-	native_annotation_string(&track_event, "daddr", dest);
-	if (packet_is_icmp(pkt)) {
-		native_annotation_uint(&track_event, "icmp_type", pkt->l4.icmp.type);
-		native_annotation_uint(&track_event, "icmp_code", pkt->l4.icmp.code);
-		if (packet_is_icmp_echo(pkt)) {
-			native_annotation_uint(&track_event, "icmp_id", ntohs(pkt->l4.icmp.id));
-			native_annotation_uint(&track_event, "icmp_seq", ntohs(pkt->l4.icmp.seq));
-		}
-	} else {
-		native_annotation_uint(&track_event, "sport", ntohs(pkt->l4.min.sport));
-		native_annotation_uint(&track_event, "dport", ntohs(pkt->l4.min.dport));
-	}
-	native_annotation_uint(&track_event, "mark", pkt->mark);
+	if (detail->ifname[0])
+		native_annotation_string(&track_event, "dev", detail->ifname);
+	if (src[0])
+		native_annotation_string(&track_event, "src", src);
+	if (dst[0])
+		native_annotation_string(&track_event, "dst", dst);
+	if (pkt->pkt_len)
+		native_annotation_uint(&track_event, "len", pkt->pkt_len);
+	if (rx_copy && detail->io_bytes)
+		native_annotation_uint(&track_event, "copy", detail->io_bytes);
 	if (pkt->proto_l3 == ETH_P_IP && pkt->ip_id_valid) {
-		native_annotation_uint(&track_event, "ip_id", pkt->l3.ipv4.id);
 		snprintf(id_hex, sizeof(id_hex), "0x%04x",
 			 (unsigned int)pkt->l3.ipv4.id);
-		native_annotation_string(&track_event, "ip_id_hex", id_hex);
+		native_annotation_string(&track_event, "ip_id", id_hex);
 	}
 	if (pkt->proto_l4 == IPPROTO_TCP) {
-		native_annotation_uint(&track_event, "tcp_seq", pkt->l4.tcp.seq);
-		native_annotation_uint(&track_event, "tcp_ack", pkt->l4.tcp.ack);
-		native_annotation_uint(&track_event, "tcp_flags", pkt->l4.tcp.flags);
+		native_annotation_uint(&track_event, "seq", pkt->l4.tcp.seq);
+		native_annotation_uint(&track_event, "ack", pkt->l4.tcp.ack);
+		native_annotation_string(&track_event, "flags", flags_str);
 	} else if (pkt->proto_l4 == IPPROTO_UDP &&
 		   pkt->l4.udp.dns_transaction_id_valid) {
-		native_annotation_uint(&track_event, "dns_transaction_id",
-				       pkt->l4.udp.dns_transaction_id);
 		snprintf(id_hex, sizeof(id_hex), "0x%04x",
 			 (unsigned int)pkt->l4.udp.dns_transaction_id);
-		native_annotation_string(&track_event, "dns_transaction_id_hex",
-					 id_hex);
+		native_annotation_string(&track_event, "dns_id", id_hex);
+	} else if (packet_is_icmp(pkt)) {
+		if (packet_is_icmp_echo(pkt))
+			snprintf(icmp_str, sizeof(icmp_str), "type=%u code=%u id=%u seq=%u",
+				 pkt->l4.icmp.type, pkt->l4.icmp.code,
+				 ntohs(pkt->l4.icmp.id), ntohs(pkt->l4.icmp.seq));
+		else
+			snprintf(icmp_str, sizeof(icmp_str), "type=%u code=%u",
+				 pkt->l4.icmp.type, pkt->l4.icmp.code);
+		native_annotation_string(&track_event, "icmp", icmp_str);
 	}
 	if (dropped && !strcmp(trace->name, "kfree_skb") &&
 	    size >= sizeof(detail_drop_event_t)) {
-		native_annotation_uint(&track_event, "drop_reason", drop->reason);
-		native_annotation_id(&track_event, "drop_location_id",
-			object_id("drop_location", drop->location));
+		char reason_full[80];
+		snprintf(reason_full, sizeof(reason_full), "%s(%u)",
+			 drop_str[0] ? drop_str : "unknown", drop->reason);
+		native_annotation_string(&track_event, "drop_reason", reason_full);
+		if (detailed)
+			native_annotation_id(&track_event, "drop_location_id",
+				object_id("drop_location", drop->location));
 	}
-	if ((!strcmp(trace->name, "qdisc_enqueue") ||
-	     !strcmp(trace->name, "qdisc_dequeue")) &&
-	    size >= sizeof(detail_qdisc_event_t)) {
-		const detail_qdisc_event_t *qdisc = (const void *)detail;
-		native_annotation_uint(&track_event, "qdisc_qlen", qdisc->qlen);
-		native_annotation_uint(&track_event, "netdev_queue_state", qdisc->state);
-		native_annotation_uint(&track_event, "qdisc_flags", qdisc->flags);
-		if (qdisc->last_update_valid)
-			native_annotation_uint(&track_event, "qdisc_last_update_jiffies",
-					       qdisc->last_update);
+	if (detailed) {
+		native_annotation_string(&track_event, "stage", stage);
+		native_annotation_id(&track_event, "skb_id", object_id("skb", event->key));
+		if (flow_id)
+			native_annotation_id(&track_event, "flow_id", flow_id);
+		if (io_id)
+			native_annotation_id(&track_event, "io_id", io_id);
+		native_annotation_uint(&track_event, "cpu", cpu);
+		native_annotation_uint(&track_event, "uid", event->uid);
+		if (detail->owner_valid) {
+			native_annotation_uint(&track_event, "owner_tid", detail->owner_tid);
+			native_annotation_uint(&track_event, "owner_tgid", detail->owner_tgid);
+			native_annotation_uint(&track_event, "owner_uid", detail->owner_uid);
+		}
+		if (detail->netns)
+			native_annotation_uint(&track_event, "netns", detail->netns);
+		if (pkt->mark)
+			native_annotation_uint(&track_event, "mark", pkt->mark);
+		if ((!strcmp(trace->name, "qdisc_enqueue") ||
+		     !strcmp(trace->name, "qdisc_dequeue")) &&
+		    size >= sizeof(detail_qdisc_event_t)) {
+			const detail_qdisc_event_t *qdisc = (const void *)detail;
+			native_annotation_uint(&track_event, "qdisc_qlen", qdisc->qlen);
+			native_annotation_uint(&track_event, "netdev_queue_state", qdisc->state);
+			native_annotation_uint(&track_event, "qdisc_flags", qdisc->flags);
+			if (qdisc->last_update_valid)
+				native_annotation_uint(&track_event, "qdisc_last_update_jiffies",
+						       qdisc->last_update);
+		}
 	}
 	annotation_size = track_event.size - annotation_offset;
-	if (!trace_ctx.args.trace_tags || socket_id)
-		native_annotation_id(&track_event, "socket_id", socket_id);
-	native_packet_overview_queue(detail, flow_id, thread->uuid, name,
-		&track_event, annotation_offset, annotation_size);
+	if (trace_ctx.args.socket_overview) {
+		native_packet_overview_queue(detail, flow_id, thread->uuid, name,
+			&track_event, annotation_offset, annotation_size);
+	} else {
+		native_event_write(pkt->ts, &track_event);
+	}
 	proto_free(&track_event);
 }
 
@@ -2716,14 +2935,19 @@ static void write_clock_snapshot(void)
 		return;
 	}
 	monotonic_ns = timespec_to_ns(&monotonic);
-	if (export_file)
+	if (export_file) {
+		const char *mode = trace_ctx.args.trace_detail ? "detail" :
+				   (trace_ctx.args.trace_tags ? "tags" : "compact");
 		fprintf(export_file,
 			"{\"schema\":\"%s\",\"type\":\"clock_snapshot\","
 			"\"monotonic_ns\":%llu,\"boottime_ns\":%llu,"
-			"\"realtime_ns\":%llu%s}\n",
+			"\"realtime_ns\":%llu,\"trace_mode\":\"%s\"%s%s}\n",
 			PERFETTO_SCHEMA, monotonic_ns,
 			timespec_to_ns(&boottime), timespec_to_ns(&realtime),
-			trace_ctx.args.trace_tags ? ",\"trace_tags\":true" : "");
+			mode,
+			trace_ctx.args.trace_tags ? ",\"trace_tags\":true" : "",
+			trace_ctx.args.socket_overview ? ",\"socket_overview\":true" : "");
+	}
 	native_clock_snapshot(monotonic_ns, timespec_to_ns(&boottime),
 			      timespec_to_ns(&realtime));
 	last_clock_snapshot_ns = monotonic_ns;
@@ -2840,6 +3064,7 @@ static int perfetto_export_native_open_internal(const char *path,
 		return -err;
 	}
 	setvbuf(native_file, native_file_buffer, _IOFBF, sizeof(native_file_buffer));
+	native_emit_interned_data();
 	write_clock_snapshot();
 	return 0;
 }
@@ -3038,15 +3263,21 @@ static void export_packet_event(const detail_event_t *detail, trace_t *trace,
 		fprintf(export_file, ",\"io_evidence\":\"stored_submission_context\"");
 	if (detail->io_multiple)
 		fprintf(export_file, ",\"submission_association\":\"multiple_calls\"");
+	if (pkt->pkt_len)
+		fprintf(export_file, ",\"pkt_len\":%u", (unsigned int)pkt->pkt_len);
+	if (trace_is_rx_copy(trace) && detail->io_bytes)
+		fprintf(export_file, ",\"copy_bytes\":%u", detail->io_bytes);
 	if (pkt->proto_l3 == ETH_P_IP && pkt->ip_id_valid)
 		fprintf(export_file,
 			",\"ip_id\":%u,\"ip_id_hex\":\"0x%04x\"",
 			pkt->l3.ipv4.id, (unsigned int)pkt->l3.ipv4.id);
-	if (pkt->proto_l4 == IPPROTO_TCP)
+	if (pkt->proto_l4 == IPPROTO_TCP) {
+		char flags_str[16];
+		format_tcp_flags(pkt->l4.tcp.flags, flags_str, sizeof(flags_str));
 		fprintf(export_file,
-			",\"tcp_seq\":%u,\"tcp_ack\":%u,\"tcp_flags\":%u",
-			pkt->l4.tcp.seq, pkt->l4.tcp.ack, pkt->l4.tcp.flags);
-	else if (pkt->proto_l4 == IPPROTO_UDP &&
+			",\"tcp_seq\":%u,\"tcp_ack\":%u,\"tcp_flags\":%u,\"tcp_flags_str\":\"%s\"",
+			pkt->l4.tcp.seq, pkt->l4.tcp.ack, pkt->l4.tcp.flags, flags_str);
+	} else if (pkt->proto_l4 == IPPROTO_UDP &&
 		 pkt->l4.udp.dns_transaction_id_valid)
 		fprintf(export_file,
 			",\"dns_transaction_id\":%u,"
@@ -3054,10 +3285,13 @@ static void export_packet_event(const detail_event_t *detail, trace_t *trace,
 			pkt->l4.udp.dns_transaction_id,
 			(unsigned int)pkt->l4.udp.dns_transaction_id);
 	if (dropped && !strcmp(trace->name, "kfree_skb") &&
-	    size >= sizeof(detail_drop_event_t))
+	    size >= sizeof(detail_drop_event_t)) {
+		char drop_str[64];
+		format_drop_reason(drop->reason, drop_str, sizeof(drop_str));
 		fprintf(export_file,
-			",\"drop_reason\":%u,\"drop_location_id\":\"%016llx\"",
-			drop->reason, object_id("drop_location", drop->location));
+			",\"drop_reason\":%u,\"drop_reason_name\":\"%s\",\"drop_location_id\":\"%016llx\"",
+			drop->reason, drop_str, object_id("drop_location", drop->location));
+	}
 	if ((!strcmp(trace->name, "qdisc_enqueue") ||
 	     !strcmp(trace->name, "qdisc_dequeue")) &&
 	    size >= sizeof(detail_qdisc_event_t)) {
@@ -3286,36 +3520,29 @@ static void export_rx_handoff(const rx_handoff_event_t *ready, int cpu)
 			ready->owner_tid, ready->owner_tgid, ready->owner_uid);
 	if (!native_file || trace_ctx.args.trace_tags)
 		return;
-	thread = native_thread_track(ready->tgid, ready->tid, ready->task);
+	thread = native_thread_net_track(ready->tgid, ready->tid, ready->task);
 	if (!thread)
 		return;
-	snprintf(name, sizeof(name), "%s%ssocket readable", tag, tag[0] ? " · " : "");
+	char src[96], dst[96];
+	format_endpoint(source, ntohs(ready->ske.l4.min.sport), src, sizeof(src));
+	format_endpoint(dest, ntohs(ready->ske.l4.min.dport), dst, sizeof(dst));
+	snprintf(name, sizeof(name), "RDY %s", tag[0] ? tag : "sock");
 	native_event_start(&event, 3, thread->uuid, name, "anettrace.rx.handoff");
-	native_event_flow(&event, socket_id, false);
-	native_annotation_id(&event, "handoff_id", handoff_id);
-	native_annotation_id(&event, "socket_id", socket_id);
-	native_annotation_id(&event, "flow_id", flow_id);
-	native_annotation_string(&event, "flow_tag", tag);
-	native_annotation_id(&event, "packet_id", 0);
-	native_annotation_string(&event, "kind", "data_ready");
-	native_annotation_string(&event, "stage", "sock_def_readable");
-	native_annotation_string(&event, "evidence", "socket_readable_callback");
-	native_annotation_string(&event, "packet_association", "unassociated");
-	native_annotation_uint(&event, "tid", ready->tid);
-	native_annotation_uint(&event, "tgid", ready->tgid);
-	native_annotation_uint(&event, "uid", ready->uid);
-	native_annotation_uint(&event, "cpu", cpu);
-	native_annotation_uint(&event, "netns", ready->netns);
-	native_annotation_uint(&event, "proto_l4", ready->ske.proto_l4);
-	native_annotation_string(&event, "saddr", source);
-	native_annotation_uint(&event, "sport", ntohs(ready->ske.l4.min.sport));
-	native_annotation_string(&event, "daddr", dest);
-	native_annotation_uint(&event, "dport", ntohs(ready->ske.l4.min.dport));
-	native_annotation_bool(&event, "owner_valid", ready->owner_valid);
-	if (ready->owner_valid) {
-		native_annotation_uint(&event, "owner_tid", ready->owner_tid);
-		native_annotation_uint(&event, "owner_tgid", ready->owner_tgid);
-		native_annotation_uint(&event, "owner_uid", ready->owner_uid);
+	if (socket_id)
+		native_annotation_id(&event, "sock", socket_id);
+	if (tag[0])
+		native_annotation_string(&event, "flow", tag);
+	if (src[0])
+		native_annotation_string(&event, "src", src);
+	if (dst[0])
+		native_annotation_string(&event, "dst", dst);
+	if (trace_ctx.args.trace_detail) {
+		native_annotation_uint(&event, "cpu", cpu);
+		if (ready->owner_valid) {
+			native_annotation_uint(&event, "owner_tid", ready->owner_tid);
+			native_annotation_uint(&event, "owner_tgid", ready->owner_tgid);
+			native_annotation_uint(&event, "owner_uid", ready->owner_uid);
+		}
 	}
 	native_event_write(ready->ts, &event);
 	proto_free(&event);
@@ -3407,34 +3634,54 @@ static void export_network_syscall(const network_syscall_event_t *call,
 {
 	static const char *names[] = { "sendto", "recvfrom", "sendmsg", "recvmsg",
 		"sendmmsg", "recvmmsg", "read", "write", "readv", "writev", "send", "recv" };
+	static const bool is_tx[] = { true, false, true, false,
+		true, false, false, true, false, true, true, false };
 	struct proto_buffer event = {};
-	struct native_track *thread;
+	struct native_track *net_track;
 	struct flow_state *flow = flow_find_any(flow_id);
 	u64 socket_id = call->socket_key ?
 		socket_instance_id(call->socket_key, call->socket_generation) : 0;
 	u64 call_id = native_uuid("syscall-call", ((u64)call->tgid << 32) |
 				  call->tid, call->start_ts);
-	u64 uuid = native_uuid("syscalls", call->tgid, call->tid);
 	bool batch = call->kind == NETWORK_SYS_SENDMMSG ||
 		     call->kind == NETWORK_SYS_RECVMMSG;
 	u64 bytes = !batch && !incomplete && call->result > 0 ? call->result : 0;
 	u64 error = !incomplete && call->result < 0 ? -call->result : 0;
 	u64 display_start = call->start_ts;
 	u64 latest = call->ts > native_ring_latest_ns ? call->ts : native_ring_latest_ns;
-	char label[32] = "", name[96];
+	char label[32] = "", outcome[32] = "", errbuf[24] = "", name[128];
 
 	if (call->kind >= NETWORK_SYS_COUNT || call->ts < call->start_ts ||
 	    (call->require_socket && !socket_id))
 		return;
+	if (!flow && socket_id && !batch)
+		flow = flow_find_by_socket(socket_id, 0);
 	/* A flow pointer is useful only if the socket instance agrees. */
 	if (!flow || !socket_id || flow->socket_id != socket_id) {
 		flow_id = 0;
 		flow = NULL;
+	} else {
+		flow_id = flow->id;
 	}
 	if (flow)
 		format_flow_label(flow, label, sizeof(label));
-	snprintf(name, sizeof(name), "%s%s%s · fd=%d", names[call->kind],
-		 label[0] ? " · " : "", label, call->fd);
+	if (incomplete)
+		snprintf(outcome, sizeof(outcome), "incomplete");
+	else if (error) {
+		format_errno_short(error, errbuf, sizeof(errbuf));
+		snprintf(outcome, sizeof(outcome), "%s", errbuf);
+	} else if (batch)
+		snprintf(outcome, sizeof(outcome), "%lldmsg", (long long)call->result);
+	else
+		snprintf(outcome, sizeof(outcome), "%lluB", (unsigned long long)bytes);
+	if (label[0])
+		snprintf(name, sizeof(name), "%s %s %s (%s)",
+			 is_tx[call->kind] ? "TX" : "RX",
+			 names[call->kind], label, outcome);
+	else
+		snprintf(name, sizeof(name), "%s %s fd=%d (%s)",
+			 is_tx[call->kind] ? "TX" : "RX",
+			 names[call->kind], call->fd, outcome);
 	if (export_file) {
 		fprintf(export_file,
 			"{\"schema\":\"%s\",\"type\":\"network_syscall\","
@@ -3469,77 +3716,42 @@ static void export_network_syscall(const network_syscall_event_t *call,
 		if (display_start < cutoff)
 			display_start = cutoff;
 	}
-	if (!native_find_track(uuid)) {
-		thread = native_thread_track(call->tgid, call->tid, call->task);
-		if (!thread)
-			return;
-		/* native_add_track may realloc the thread pointer. */
-		u64 parent_uuid = thread->uuid;
-		if (!native_add_track(uuid, ((u64)call->tgid << 32) | call->tid,
-				      NATIVE_TRACK_SYSCALL))
-			return;
-		native_descriptor(uuid, "Network syscalls", parent_uuid,
-				  NATIVE_TRACK_SYSCALL, call->tgid, call->tid);
-	}
-	native_event_start(&event, 1, uuid, name, "anettrace.syscall");
-	native_annotation_string(&event, "syscall", names[call->kind]);
-	native_annotation_uint(&event, "abi", call->abi);
-	native_annotation_string(&event, "result_unit", batch ? "messages" : "bytes");
-	if (batch)
-		native_annotation_uint(&event, "requested_messages", call->requested_messages);
-	native_event_flow(&event, call_id, false);
-	native_annotation_id(&event, "call_id", call_id);
-	native_annotation_id(&event, "socket_id", socket_id);
-	native_annotation_id(&event, "flow_id", flow_id);
-	native_annotation_string(&event, "flow_tag", label);
-	native_annotation_uint(&event, "tid", call->tid);
-	native_annotation_uint(&event, "tgid", call->tgid);
-	native_annotation_uint(&event, "uid", call->uid);
+	net_track = native_thread_net_track(call->tgid, call->tid, call->task);
+	if (!net_track)
+		return;
+	native_event_start(&event, 1, net_track->uuid, name, "anettrace.syscall");
+	if (trace_ctx.args.trace_detail)
+		native_event_flow(&event, call_id, false);
+	native_annotation_id(&event, "call", call_id);
+	if (socket_id)
+		native_annotation_id(&event, "sock", socket_id);
+	if (label[0])
+		native_annotation_string(&event, "flow", label);
 	native_annotation_int(&event, "fd", call->fd);
-	native_annotation_uint(&event, "flags", call->flags);
-	native_annotation_uint(&event, "start_ts_ns", call->start_ts);
-	native_annotation_uint(&event, "end_ts_ns", call->ts);
-	native_annotation_uint(&event, "duration_ns", call->ts - call->start_ts);
-	native_annotation_bool(&event, "requested_valid", call->requested_valid);
 	if (call->requested_valid)
-		native_annotation_uint(&event, "requested_bytes", call->requested_bytes);
-	native_annotation_bool(&event, "incomplete", incomplete);
-	native_annotation_bool(&event, "start_clipped", display_start != call->start_ts);
+		native_annotation_uint(&event, "req", call->requested_bytes);
 	if (!incomplete) {
-		native_annotation_int(&event, "result", call->result);
-		native_annotation_uint(&event, "bytes", bytes);
-		native_annotation_uint(&event, "error", error);
+		if (error)
+			native_annotation_string(&event, "error", errbuf);
+		else if (batch)
+			native_annotation_int(&event, "result", call->result);
+		else
+			native_annotation_uint(&event, "bytes", bytes);
+	} else {
+		native_annotation_bool(&event, "incomplete", true);
+	}
+	if (display_start != call->start_ts)
+		native_annotation_bool(&event, "start_clipped", true);
+	native_annotation_uint(&event, "dur_us", (call->ts - call->start_ts) / 1000);
+	if (trace_ctx.args.trace_detail) {
+		if (flow_id)
+			native_annotation_id(&event, "flow_id", flow_id);
+		native_annotation_uint(&event, "uid", call->uid);
 	}
 	native_syscall_wakeup(&event, call);
 	native_event_write(display_start, &event);
 	proto_free(&event);
-	native_event_start(&event, 2, uuid, NULL, "anettrace.syscall");
-	native_event_write(call->ts, &event);
-	proto_free(&event);
-	if (trace_ctx.args.trace_tags)
-		return;
-	/* Perfetto associates flows on slice END with the beginning of that
-	 * duration. A separate result instant gives RX a forward-time endpoint. */
-	snprintf(name, sizeof(name), "%s returned%s%s", names[call->kind],
-		 label[0] ? " · " : "", label);
-	native_event_start(&event, 3, uuid, name, "anettrace.syscall.complete");
-	native_event_flow(&event, call_id, true);
-	native_annotation_string(&event, "syscall", names[call->kind]);
-	native_annotation_id(&event, "call_id", call_id);
-	native_annotation_id(&event, "socket_id", socket_id);
-	native_annotation_id(&event, "flow_id", flow_id);
-	native_annotation_string(&event, "flow_tag", label);
-	native_annotation_uint(&event, "tid", call->tid);
-	native_annotation_uint(&event, "tgid", call->tgid);
-	native_annotation_int(&event, "fd", call->fd);
-	native_annotation_string(&event, "result_unit", batch ? "messages" : "bytes");
-	native_annotation_bool(&event, "incomplete", incomplete);
-	if (!incomplete) {
-		native_annotation_int(&event, "result", call->result);
-		native_annotation_uint(&event, "bytes", bytes);
-		native_annotation_uint(&event, "error", error);
-	}
-	native_syscall_wakeup(&event, call);
+	native_event_start(&event, 2, net_track->uuid, NULL, "anettrace.syscall");
 	native_event_write(call->ts, &event);
 	proto_free(&event);
 }
@@ -3900,14 +4112,16 @@ void perfetto_export_close(u64 event_count)
 	if (native_file) {
 		size_t i;
 
-		native_export_meta(end_ts, "socket_packet_overview", -1,
-			native_overview_emitted, "mirrored_events",
-			native_overview_unresolved, "unresolved_events",
-			native_overview_ambiguous, "ambiguous_events");
-		native_export_meta(end_ts, "socket_packet_overview_buffer", -1,
-			native_overview_capacity_flushes, "capacity_flushes",
-			NATIVE_OVERVIEW_WINDOW_NS, "window_ns",
-			NATIVE_OVERVIEW_MAX_EVENTS, "max_events");
+		if (trace_ctx.args.socket_overview) {
+			native_export_meta(end_ts, "socket_packet_overview", -1,
+				native_overview_emitted, "mirrored_events",
+				native_overview_unresolved, "unresolved_events",
+				native_overview_ambiguous, "ambiguous_events");
+			native_export_meta(end_ts, "socket_packet_overview_buffer", -1,
+				native_overview_capacity_flushes, "capacity_flushes",
+				NATIVE_OVERVIEW_WINDOW_NS, "window_ns",
+				NATIVE_OVERVIEW_MAX_EVENTS, "max_events");
+		}
 
 		for (i = 0; i < native_track_count; i++)
 			if (native_tracks[i].kind == NATIVE_TRACK_SOCKET)

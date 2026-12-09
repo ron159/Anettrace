@@ -33,12 +33,26 @@ from typing import Any, Iterable, Sequence
 ROOT = Path(__file__).resolve().parents[1]
 EVENT_SCHEMA = "anettrace.perfetto.v1"
 MANIFEST_SCHEMA = "anettrace.capture.v1"
-DEFAULT_DURATIONS = {"sched": 10, "light": 10, "full": 20, "long": 600, "none": 10}
+DEFAULT_DURATIONS = {"ui": 15, "sched": 10, "light": 10, "full": 20, "long": 600, "none": 10}
 REMOTE_ROOT = "/data/local/tmp"
 PERFETTO_CONFIG_ROOT = "/data/misc/perfetto-configs"
 PERFETTO_TRACE_ROOT = "/data/misc/perfetto-traces"
 ANETTRACE_READY_MARKER = "begin trace..."
 ANETTRACE_STARTUP_TIMEOUT_S = 30.0
+
+UI_ATRACE_CATEGORIES = (
+    "aidl",
+    "am",
+    "binder_driver",
+    "binder_lock",
+    "gfx",
+    "input",
+    "network",
+    "sched",
+    "sync",
+    "view",
+    "wm",
+)
 
 ATRACE_CATEGORIES = (
     "aidl",
@@ -148,8 +162,50 @@ def bound_perfetto_config(source: str, duration_s: int) -> str:
 
 def render_perfetto_config(profile: str, duration_s: int) -> str:
     """Build a textproto config for one supported system-trace profile."""
-    if profile not in {"sched", "light", "full", "long"}:
+    if profile not in {"ui", "sched", "light", "full", "long"}:
         raise ValueError(f"profile has no Perfetto config: {profile}")
+
+    if profile == "ui":
+        return f"""buffers: {{
+  size_kb: 65536
+  fill_policy: RING_BUFFER
+}}
+buffers: {{ size_kb: 2048 fill_policy: RING_BUFFER }}
+buffers: {{ size_kb: 4096 fill_policy: RING_BUFFER }}
+data_sources: {{
+  config {{
+    name: "linux.process_stats"
+    target_buffer: 1
+    process_stats_config {{
+      scan_all_processes_on_start: true
+      proc_stats_poll_ms: 5000
+    }}
+  }}
+}}
+data_sources: {{
+  config {{
+    name: "linux.ftrace"
+    target_buffer: 0
+    ftrace_config {{
+{_field_lines("atrace_categories", UI_ATRACE_CATEGORIES, 6)}
+      atrace_apps: "*"
+{_field_lines("ftrace_events", SCHED_EVENTS, 6)}
+      compact_sched {{ enabled: true }}
+      buffer_size_kb: 16384
+      drain_period_ms: 500
+    }}
+  }}
+}}
+data_sources: {{
+  config {{
+    name: "android.surfaceflinger.frametimeline"
+    target_buffer: 2
+  }}
+}}
+duration_ms: {duration_s * 1000}
+flush_period_ms: 30000
+incremental_state_config {{ clear_period_ms: 5000 }}
+"""
 
     if profile == "sched":
         return f"""buffers: {{
@@ -744,6 +800,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ),
     )
     target.add_argument(
+        "--socket-overview",
+        action="store_true",
+        help="emit per-socket TX/RX mirror tracks (off by default)",
+    )
+    target.add_argument(
         "--wakeup-chain",
         action="store_true",
         help="record observed wake-to-run context at network syscall entry",
@@ -760,9 +821,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
     parser.add_argument(
         "--profile",
-        choices=("sched", "light", "full", "long", "none"),
-        default="sched",
-        help="system Perfetto data sources (default: sched); independent of network --trace-detail",
+        choices=("ui", "sched", "light", "full", "long", "none"),
+        default="ui",
+        help="system Perfetto data sources (default: ui = sched + UI + binder); independent of network --trace-detail",
     )
     parser.add_argument("--duration", type=int, help="capture seconds; profile default when omitted")
     parser.add_argument("--out", type=Path, help="new or empty output directory")
@@ -818,8 +879,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--rx-context requires --package or --uid without --tid/--pid")
     if args.uid == 0 and args.pid is None:
         parser.error("--uid 0 alone is too broad; add --tid")
-    if args.trace_tags and (args.trace_detail or args.connect_diagnostics):
-        parser.error("--trace-tags cannot be combined with --trace-detail or --connect-diagnostics")
+    if args.trace_tags and (args.trace_detail or args.connect_diagnostics or args.socket_overview):
+        parser.error("--trace-tags cannot be combined with --trace-detail, --connect-diagnostics, or --socket-overview")
     if args.duration is not None and args.duration <= 0:
         parser.error("duration must be a positive integer")
     if args.max_device_file_mib is not None and args.max_device_file_mib <= 0:
@@ -1039,6 +1100,8 @@ def capture(args: argparse.Namespace) -> Path:
         trace_mode_args = ["--trace-detail"] if args.trace_detail else []
         if args.trace_tags:
             trace_mode_args.append("--trace-tags")
+        if args.socket_overview:
+            trace_mode_args.append("--socket-overview")
         diagnostic_args = ["--connect-diagnostics"] if args.connect_diagnostics else []
         wakeup_args = ["--wakeup-chain"] if args.wakeup_chain else []
         rx_context_args = ["--rx-context"] if args.rx_context else []
