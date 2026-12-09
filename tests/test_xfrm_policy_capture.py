@@ -43,6 +43,7 @@ static detail_event_t event_storage;
 static unsigned emitted;
 static detail_event_t *trace_event_buffer(void) { return &event_storage; }
 static void do_event_output(context_info_t *info, unsigned size) { emitted++; }
+static bool func_is_silent(bpf_args_t *args, u16 func) { (void)args; (void)func; return false; }
 ''' + helpers.function(source, "default_handle_entry") + r'''
 #define info_get_arg(info, index) ((void *)((u64 *)(info)->ctx)[index])
 static int fake_policy(context_info_t *info);

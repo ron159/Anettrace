@@ -164,7 +164,7 @@ static struct native_track *native_socket_track(u64 id, u32 pid, const char *nam
     return NULL;
 }
 static FILE *export_file, *native_file;
-static struct { struct { bool trace_tags; } args; } trace_ctx;
+static struct { struct { bool trace_tags, trace_detail; } args; } trace_ctx;
 static unsigned begins;
 static u64 begin_ts;
 static const char *trace_event_name(trace_t *t, const void *e) { return "UDP write"; }
@@ -186,6 +186,7 @@ struct pending_io pending = {.active=true, .tx=true, .start_ts=100,
     .socket_id=90, .native_track_uuid=99};
 trace_t trace = {.name="udp_sendmsg"};
 native_file = stdout; export_file = tmpfile();
+trace_ctx.args.trace_detail = true;
 if (!export_file) return 2;
 pending_io_emit_start(&pending, &trace, NULL);
 rewind(export_file);

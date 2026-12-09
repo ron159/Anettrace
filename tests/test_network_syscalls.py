@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class NetworkSyscallContracts(unittest.TestCase):
     def test_default_profiles_include_entry_and_exit(self):
         source = (ROOT / "src/trace.c").read_text()
-        for profile in ("perfetto_compact_traces", "perfetto_detailed_traces"):
+        for profile in ("perfetto_tags_traces", "perfetto_compact_traces", "perfetto_detailed_traces"):
             block = source.split("static char " + profile + "[] =", 1)[1].split(";", 1)[0]
             if block.strip() == '"all"':
                 catalogue = (ROOT / "src/trace.yaml").read_text()
@@ -40,7 +40,7 @@ class NetworkSyscallContracts(unittest.TestCase):
             "static void handle_network_syscall(", 1)[0]
         self.assertNotIn("tx_bytes +=", block)
         self.assertNotIn("rx_bytes +=", block)
-        self.assertIn('"Network syscalls"', block)
+        self.assertIn("native_thread_net_track", block)
         self.assertIn('"incomplete"', block)
 
     def test_native_pairing_results_and_fd_reuse(self):
@@ -82,17 +82,16 @@ static size_t pending_syscall_count;
 static u64 lost_events;
 static u64 native_ring_window_ns, native_ring_latest_ns;
 static FILE *export_file, *native_file;
-static struct { struct { bool trace_tags; } args; } trace_ctx;
+static struct { struct { bool trace_tags, trace_detail; } args; } trace_ctx;
 static u64 begin_ts, end_ts;
 static unsigned event_type, begins, ends;
 static struct flow_state *flow_find_any(u64 id) { return id == 123 ? &flow : NULL; }
+static struct flow_state *flow_find_by_socket(u64 sk, u8 proto) { (void)proto; return sk == 99 ? &flow : NULL; }
 static u64 socket_instance_id(u64 key, u32 gen) { return key + gen; }
 static u64 native_uuid(const char *s, u64 a, u64 b) { return a ^ b; }
 static void format_flow_label(struct flow_state *f, char *s, size_t n) { snprintf(s,n,"tcp-1"); }
-static struct native_track *native_find_track(u64 id) { return &track; }
-static struct native_track *native_thread_track(u32 p,u32 t,const char *s) { return &track; }
-static struct native_track *native_add_track(u64 a,u64 b,int k) { return &track; }
-static void native_descriptor(u64 a,const char *s,u64 b,int k,u32 p,u32 t) {}
+static void format_errno_short(u64 err, char *s, size_t n) { snprintf(s,n,"-%llu",(unsigned long long)err); }
+static struct native_track *native_thread_net_track(u32 p,u32 t,const char *s) { (void)p;(void)t;(void)s; return &track; }
 static void native_event_start(struct proto_buffer *e,u32 t,u64 id,const char *s,const char *c) { event_type=t; }
 static void native_annotation_string(struct proto_buffer *e,const char *k,const char *v) {}
 static void native_annotation_id(struct proto_buffer *e,const char *k,u64 v) {}

@@ -17,7 +17,7 @@ class ExplicitTracePresetTests(unittest.TestCase):
         pseudo = function(source, 'trace_prepare_pesudo')
         names = set(re.findall(r'&trace_(\w+)', pseudo))
         names.add('tcp_ack_update_rtt')
-        for preset in ('perfetto_compact_traces', 'connect_diagnostic_traces'):
+        for preset in ('perfetto_tags_traces', 'perfetto_compact_traces', 'connect_diagnostic_traces'):
             initializer = re.search(r'static char ' + preset + r'\[\]\s*=\s*(.*?);',
                                     pseudo, re.S).group(1)
             names.update(''.join(re.findall(r'"([^"]*)"', initializer)).split(','))
@@ -41,15 +41,19 @@ class ExplicitTracePresetTests(unittest.TestCase):
 #define pr_debug(...) ((void)0)
 enum { TRACE_MODE_TIMELINE, TRACE_MODE_BASIC, TRACE_MODE_DIAG, TRACE_MODE_SOCK,
        TRACE_MODE_MONITOR, TRACE_MODE_DROP, TRACE_MODE_RTT, TRACE_MODE_LATENCY };
+enum { PERFETTO_MODE_COMPACT = 0, PERFETTO_MODE_TAGS = 1, PERFETTO_MODE_DETAIL = 2 };
+#define IPPROTO_ICMP 1
+#define IPPROTO_ICMPV6 58
 #define TRACE_MODE_BPF_CTX_MASK ((1U<<TRACE_MODE_TIMELINE)|(1U<<TRACE_MODE_DIAG)|(1U<<TRACE_MODE_LATENCY))
 typedef struct { char name[64]; unsigned index, status, monitor; bool def; } trace_t;
 typedef struct { int unused; } trace_group_t;
 typedef struct {
-    bool perfetto, detail, latency_summary, drop_reason, network_socket_filter,
+    bool perfetto, perfetto_skip_icmp, detail, latency_summary, drop_reason, network_socket_filter,
          has_filter, uid_enabled, match_mode, latency_free;
+    unsigned char perfetto_mode;
     unsigned rate_limit, __rate_limit, netns, pid, uid, latency_min, first_rtt,
              last_rtt, trace_mode, max_event;
-    struct { unsigned pkt_len_1, pkt_len_2, tcp_flags; } pkt;
+    struct { unsigned pkt_len_1, pkt_len_2, tcp_flags, l4_proto; } pkt;
 } bpf_args_t;
 ''' + arguments + r'''
 static struct {

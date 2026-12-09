@@ -74,6 +74,42 @@ def flow_prefix(record: dict[str, Any]) -> str:
     return "flow"
 
 
+def format_endpoint(addr: Any, port: Any) -> str:
+    if not addr:
+        return ""
+    text = str(addr)
+    p = int(port or 0)
+    if not p:
+        return text
+    return f"[{text}]:{p}" if ":" in text else f"{text}:{p}"
+
+
+def format_tcp_flags(flags: Any) -> str:
+    if isinstance(flags, str) and flags:
+        return flags
+    val = int(flags or 0)
+    out = "".join(ch for bit, ch in ((2, "S"), (1, "F"), (4, "R"), (8, "P"), (16, "A")) if val & bit)
+    return out or "."
+
+
+ERRNO_NAMES = {
+    11: "EAGAIN", 115: "EINPROGRESS", 4: "EINTR", 111: "ECONNREFUSED",
+    104: "ECONNRESET", 110: "ETIMEDOUT", 32: "EPIPE", 101: "ENETUNREACH",
+    113: "EHOSTUNREACH", 107: "ENOTCONN", 103: "ECONNABORTED", 90: "EMSGSIZE",
+}
+
+
+def icmp_is_echo(protocol: int, icmp_type: Any) -> bool:
+    if icmp_type is None:
+        return False
+    t = int(icmp_type)
+    return (protocol == 1 and t in (0, 8)) or (protocol == 58 and t in (128, 129))
+
+
+def format_errno_short(err: int) -> str:
+    return ERRNO_NAMES.get(err, f"-{err}")
+
+
 def packet_flow_anchor(record: dict[str, Any]) -> bool:
     if "flow_anchor" in record:
         return bool(record["flow_anchor"])
@@ -82,8 +118,8 @@ def packet_flow_anchor(record: dict[str, Any]) -> bool:
     direction = str(record.get("direction", ""))
     if direction == "tx":
         if protocol == 6:
-            return stage in ("ip_output", "ip6_output", "__tcp_transmit_skb")
-        return stage in ("ip_output", "ip6_output")
+            return stage in ("dev_hard_start_xmit", "ip_output", "ip6_output", "__tcp_transmit_skb")
+        return stage in ("dev_hard_start_xmit", "ip_output", "ip6_output")
     if direction == "rx":
         if protocol == 6:
             return stage in ("tcp_v4_rcv", "tcp_v6_rcv")
@@ -116,18 +152,37 @@ SOCKET_SNAPSHOT_FIELDS = (
 
 
 class PerfettoExporter:
-    def __init__(self, records: Iterable[dict[str, Any]], *, trace_tags: bool = False) -> None:
+    def __init__(
+        self,
+        records: Iterable[dict[str, Any]],
+        *,
+        trace_tags: bool = False,
+        trace_detail: bool = False,
+        socket_overview: bool = False,
+    ) -> None:
         self.records = list(records)
+        snap_modes = [r.get("trace_mode") for r in self.records if r.get("type") == "clock_snapshot" and r.get("trace_mode")]
         self.trace_tags = trace_tags or any(
-            r.get("type") == "clock_snapshot" and r.get("trace_tags") is True
+            r.get("type") == "clock_snapshot" and (r.get("trace_tags") is True or r.get("trace_mode") == "tags")
             for r in self.records
+        )
+        self.trace_detail = (not self.trace_tags) and (
+            trace_detail or ("detail" in snap_modes)
+        )
+        self.socket_overview = (not self.trace_tags) and (
+            socket_overview or any(
+                r.get("type") == "clock_snapshot" and r.get("socket_overview") is True
+                for r in self.records
+            )
         )
         self.builder = TraceProtoBuilder()
         self.descriptors: set[int] = set()
         self.process_tracks: dict[int, int] = {}
         self.thread_tracks: dict[tuple[int, int], int] = {}
+        self.thread_net_tracks: dict[tuple[int, int], int] = {}
         self.socket_tracks: dict[str, int] = {}
         self.socket_lifetimes: set[str] = set()
+        self.socket_state_active: set[str] = set()
         self.closed_sockets: set[str] = set()
         self.flow_tracks: dict[str, int] = {}
         self.flow_labels: dict[str, str] = {}
@@ -304,6 +359,19 @@ class PerfettoExporter:
         self.thread_tracks[key] = uuid
         return uuid
 
+    def thread_net_track(self, record: dict[str, Any]) -> int:
+        tgid = int(record.get("tgid", 0))
+        tid = int(record.get("tid", 0))
+        key = (tgid, tid)
+        uuid = self.thread_net_tracks.get(key)
+        if uuid is not None:
+            return uuid
+        parent_uuid = self.thread_track(record)
+        uuid = stable_uuid("net-thread", tgid, tid)
+        self.descriptor(uuid, "Network", parent_uuid)
+        self.thread_net_tracks[key] = uuid
+        return uuid
+
     def socket_track(self, socket_id: str, record: dict[str, Any]) -> int:
         uuid = self.socket_tracks.get(socket_id)
         if uuid is not None:
@@ -458,178 +526,141 @@ class PerfettoExporter:
             self.add_annotations(track_event, annotations[0], annotations[1])
 
     def export_socket_create(self, record: dict[str, Any]) -> None:
-        thread_track = self.thread_track(record)
-        socket_id = str(record["socket_id"])
-        flow_id = id_value(socket_id)
-        self.event(
-            int(record["start_ts_ns"]),
-            thread_track,
-            TrackEvent.TYPE_SLICE_BEGIN,
-            "socket allocation",
-            "anettrace.socket",
-            flow_id,
-            annotations=(record, ("socket_id", "cpu", "uid")),
-        )
-        self.event(
-            int(record["ts_ns"]),
-            thread_track,
-            TrackEvent.TYPE_SLICE_END,
-            category="anettrace.socket",
-            flow_id=flow_id,
-        )
         if self.trace_tags:
             return
-        socket_track = self.socket_track(socket_id, record)
-        if socket_id in self.socket_lifetimes:
-            self.event(
-                int(record["start_ts_ns"]),
-                socket_track,
-                TrackEvent.TYPE_SLICE_END,
-                category="anettrace.socket",
-                flow_id=flow_id,
-                terminating_flow=True,
-            )
+        net_track = self.thread_net_track(record)
+        socket_id = str(record["socket_id"])
+        args = {"sock": socket_id}
+        if self.trace_detail:
+            args["cpu"] = record.get("cpu")
+            args["uid"] = record.get("uid")
+        self.event(
+            int(record["start_ts_ns"]),
+            net_track,
+            TrackEvent.TYPE_SLICE_BEGIN,
+            "sock alloc",
+            "anettrace.socket",
+            annotations=(args, tuple(k for k, v in args.items() if v is not None)),
+        )
         self.event(
             int(record["ts_ns"]),
-            socket_track,
-            TrackEvent.TYPE_SLICE_BEGIN,
-            "socket lifetime",
-            "anettrace.socket",
-            flow_id,
-            annotations=(record, ("socket_id",)),
+            net_track,
+            TrackEvent.TYPE_SLICE_END,
+            category="anettrace.socket",
         )
-        self.socket_lifetimes.add(socket_id)
-        self.closed_sockets.discard(socket_id)
+
+    def _close_socket_state(self, socket_id: str, ts_ns: int) -> None:
+        if socket_id in self.socket_state_active and socket_id in self.socket_tracks:
+            self.event(
+                ts_ns,
+                self.socket_tracks[socket_id],
+                TrackEvent.TYPE_SLICE_END,
+                category="anettrace.socket.state",
+            )
+            self.socket_state_active.discard(socket_id)
 
     def export_socket_state(self, record: dict[str, Any]) -> None:
+        if self.trace_tags:
+            return
         record = self.chain_record(record)
         socket_id = str(record["socket_id"])
         socket_track = self.socket_track(socket_id, record)
-        if (
-            socket_id not in self.socket_lifetimes
-            and socket_id not in self.closed_sockets
-            and not record.get("terminal")
-        ):
-            self.event(
-                int(record["ts_ns"]),
-                socket_track,
-                TrackEvent.TYPE_SLICE_BEGIN,
-                "socket lifetime",
-                "anettrace.socket",
-                id_value(socket_id),
-            )
-            self.socket_lifetimes.add(socket_id)
-        self.event(
-            int(record["ts_ns"]),
-            socket_track,
-            TrackEvent.TYPE_INSTANT,
-            f"{record['old_state_name']} → {record['new_state_name']}",
-            "anettrace.socket.state",
-            id_value(socket_id),
-            annotations=(
-                record,
-                (
-                    *SOCKET_SNAPSHOT_FIELDS,
-                    "socket_id",
-                    "flow_id",
-                    "flow_tag",
-                    "old_state",
-                    "new_state",
-                    "saddr",
-                    "sport",
-                    "daddr",
-                    "dport",
-                    "cpu",
-                    "tid",
-                    "uid",
-                ),
-            ),
-        )
+        ts_ns = int(record["ts_ns"])
+        self._close_socket_state(socket_id, ts_ns)
         if record.get("terminal"):
-            if socket_id in self.socket_lifetimes:
-                self.event(
-                    int(record["ts_ns"]),
-                    socket_track,
-                    TrackEvent.TYPE_SLICE_END,
-                    category="anettrace.socket",
-                    flow_id=id_value(socket_id),
-                    terminating_flow=True,
-                )
-                self.socket_lifetimes.remove(socket_id)
             self.closed_sockets.add(socket_id)
+            return
+        src = format_endpoint(record.get("saddr"), record.get("sport"))
+        dst = format_endpoint(record.get("daddr"), record.get("dport"))
+        tag = str(record.get("flow_tag", ""))
+        new_state = str(record.get("new_state_name", "UNKNOWN"))
+        parts = [new_state]
+        if tag:
+            parts.append(tag)
+        if dst:
+            parts.append(dst)
+        args: dict[str, Any] = {"sock": socket_id}
+        if tag:
+            args["flow"] = tag
+        if src:
+            args["src"] = src
+        if dst:
+            args["dst"] = dst
+        if self.trace_detail:
+            for k in ("cpu", "uid", *SOCKET_SNAPSHOT_FIELDS):
+                if k in record:
+                    args[k] = record[k]
+        self.event(
+            ts_ns,
+            socket_track,
+            TrackEvent.TYPE_SLICE_BEGIN,
+            " · ".join(parts),
+            "anettrace.socket.state",
+            annotations=(args, tuple(args.keys())),
+        )
+        self.socket_state_active.add(socket_id)
 
     def export_socket_event(self, record: dict[str, Any]) -> None:
+        if self.trace_tags:
+            return
         record = self.chain_record(record)
         socket_id = str(record["socket_id"])
-        socket_track = self.socket_track(socket_id, record)
-        if (
-            socket_id not in self.socket_lifetimes
-            and socket_id not in self.closed_sockets
-            and not record.get("terminal")
-        ):
-            self.event(
-                int(record["ts_ns"]),
-                socket_track,
-                TrackEvent.TYPE_SLICE_BEGIN,
-                "socket lifetime",
-                "anettrace.socket",
-                id_value(socket_id),
-            )
-            self.socket_lifetimes.add(socket_id)
-        self.event(
-            int(record["ts_ns"]),
-            self.thread_track(record),
-            TrackEvent.TYPE_INSTANT,
-            str(record["stage"]),
-            "anettrace.socket",
-            id_value(socket_id),
-            bool(record.get("terminal")),
-            annotations=(
-                record,
-                (
-                    *SOCKET_SNAPSHOT_FIELDS,
-                    "socket_id",
-                    "flow_id",
-                    "flow_tag",
-                    "saddr",
-                    "sport",
-                    "daddr",
-                    "dport",
-                    "cpu",
-                    "uid",
-                    "direction",
-                    "owner_valid",
-                    "owner_tid",
-                    "owner_tgid",
-                    "owner_uid",
-                    "owner_socket_id",
-                    "reset_reason",
-                    "first_rtt_us",
-                    "last_rtt_us",
-                ),
-            ),
-        )
+        ts_ns = int(record["ts_ns"])
         if record.get("terminal"):
-            if socket_id in self.socket_lifetimes:
-                self.event(
-                    int(record["ts_ns"]),
-                    socket_track,
-                    TrackEvent.TYPE_SLICE_END,
-                    category="anettrace.socket",
-                    flow_id=id_value(socket_id),
-                    terminating_flow=True,
-                )
-                self.socket_lifetimes.remove(socket_id)
+            self._close_socket_state(socket_id, ts_ns)
             self.closed_sockets.add(socket_id)
+            if not self.trace_detail:
+                return
+        src = format_endpoint(record.get("saddr"), record.get("sport"))
+        dst = format_endpoint(record.get("daddr"), record.get("dport"))
+        tag = str(record.get("flow_tag", ""))
+        stage = str(record["stage"])
+        if not self.trace_detail:
+            label = {"TCP socket close": "CLOSE", "tcp_close": "CLOSE",
+                     "tcp_retransmit_skb": "RETRANS"}.get(stage, stage)
+            if "reset" in stage.lower():
+                label = "RST"
+            name = f"{label} {tag}" if tag else label
+        else:
+            name = self.chain_name(record, stage)
+        args: dict[str, Any] = {"sock": socket_id}
+        if tag:
+            args["flow"] = tag
+        if src:
+            args["src"] = src
+        if dst:
+            args["dst"] = dst
+        if self.trace_detail:
+            for k in ("cpu", "uid", *SOCKET_SNAPSHOT_FIELDS):
+                if k in record:
+                    args[k] = record[k]
+        for k in ("reset_reason", "first_rtt_us", "last_rtt_us"):
+            if k in record:
+                args[k] = record[k]
+        self.event(
+            ts_ns,
+            self.thread_net_track(record),
+            TrackEvent.TYPE_INSTANT,
+            name,
+            "anettrace.socket",
+            annotations=(args, tuple(args.keys())),
+        )
 
     def export_packet_event(self, record: dict[str, Any]) -> None:
+        stage_raw = str(record.get("stage", ""))
+        rx_copy = stage_raw in (
+            "APP-RX", "socket data copy to application",
+            "skb_copy_datagram_iter", "skb_copy_and_csum_datagram_msg",
+        )
         if self.trace_tags and not (
             packet_flow_anchor(record)
+            or rx_copy
             or (int(record.get("proto_l4", 0)) in (1, 58)
-                and str(record.get("stage", "")).split(".")[0] in (
-                    "ip_output", "ip6_output", "icmp_rcv", "icmpv6_rcv",
-                    "ICMP packet send", "ICMP packet receive",
-                    "ICMPv6 packet send", "ICMPv6 packet receive"))
+                and stage_raw.split(".")[0] in (
+                    "dev_hard_start_xmit", "ip_output", "ip6_output",
+                    "icmp_rcv", "icmpv6_rcv", "ICMP TX", "ICMP RX",
+                    "ICMPv6 TX", "ICMPv6 RX", "ICMP packet send",
+                    "ICMP packet receive", "ICMPv6 packet send", "ICMPv6 packet receive"))
         ):
             return
         packet_id = str(record["packet_id"])
@@ -637,173 +668,166 @@ class PerfettoExporter:
         packet_record = self.chain_record(record)
         tag = packet_record.get("flow_tag") or flow_prefix(record)
         protocol = int(record.get("proto_l4", 0) or 0)
-        protocol_fields = ("sport", "dport")
-        if protocol in (1, 58):
-            protocol_fields = ("icmp_type", "icmp_code")
-            echo_types = (0, 8) if protocol == 1 else (128, 129)
-            if int(record.get("icmp_type", -1)) in echo_types:
-                protocol_fields += ("icmp_id", "icmp_seq")
-        source_track = self.thread_track(record)
+        direction = str(record.get("direction", "unknown"))
+        dir_tag = {"tx": "TX", "rx": "RX"}.get(direction, "PKT")
+        dropped = bool(record.get("dropped"))
+        pkt_len = int(record.get("pkt_len", 0) or 0)
+        copy_bytes = int(record.get("copy_bytes", 0) or 0)
+        flags_str = str(record.get("tcp_flags_str") or (format_tcp_flags(record.get("tcp_flags")) if protocol == 6 else ""))
+        ip_id_hex = str(record.get("ip_id_hex", ""))
+        if not ip_id_hex and record.get("ip_id") is not None and int(record.get("proto_l3", 0) or 0) == 0x0800:
+            ip_id_hex = f"0x{int(record['ip_id']):04x}"
+        dns_id_hex = str(record.get("dns_transaction_id_hex", ""))
+        if not dns_id_hex and record.get("dns_transaction_id") is not None:
+            dns_id_hex = f"0x{int(record['dns_transaction_id']):04x}"
+
+        if dropped:
+            dname = str(record.get("drop_reason_name", ""))
+            name = f"DROP {tag} {dname}".strip()
+        elif rx_copy and not self.trace_detail:
+            sz = copy_bytes or pkt_len
+            name = f"APP-RX {tag} ({sz}B)" if sz else f"APP-RX {tag}"
+        elif self.trace_detail:
+            if protocol == 6:
+                name = f"{tag} · {stage_raw} [{flags_str}] seq={record.get('tcp_seq', 0)}"
+            elif dns_id_hex:
+                name = f"{tag} · {stage_raw} {dns_id_hex}"
+            else:
+                name = f"{tag} · {stage_raw}"
+        elif protocol == 6:
+            tail = f"id={ip_id_hex}" if ip_id_hex else (f"{pkt_len}B" if pkt_len else "")
+            name = f"{dir_tag} {tag} [{flags_str}] seq={record.get('tcp_seq', 0)}" + (f" {tail}" if tail else "")
+        elif dns_id_hex:
+            name = f"{dir_tag} {tag} {dns_id_hex}"
+        elif protocol == 17:
+            tail = f"id={ip_id_hex}" if ip_id_hex else ""
+            sz = f"{pkt_len}B" if pkt_len else ""
+            extra = " ".join(p for p in (sz, tail) if p)
+            name = f"{dir_tag} {tag}" + (f" {extra}" if extra else "")
+        elif protocol in (1, 58):
+            if icmp_is_echo(protocol, record.get("icmp_type")) and record.get("icmp_id") is not None:
+                name = f"{dir_tag} {tag} t={record.get('icmp_type')} id={record.get('icmp_id')} seq={record.get('icmp_seq')}"
+            else:
+                name = f"{dir_tag} {tag} t={record.get('icmp_type')} c={record.get('icmp_code')}"
+        else:
+            name = f"{tag} · {stage_raw}"
+
+        source_track = self.thread_net_track(record)
         socket = self.packet_socket_id(record)
-        if self.trace_tags:
-            packet_record["socket_id"] = f"{socket or 0:016x}"
+        call_val = nonzero_id(record.get("call_id"))
+        args: dict[str, Any] = {"pkt": packet_id}
+        if tag:
+            args["flow"] = tag
+        if socket:
+            args["sock"] = f"{socket:016x}"
+        if call_val:
+            args["call"] = str(record["call_id"])
+        args["dir"] = direction
+        if record.get("ifname"):
+            args["dev"] = str(record["ifname"])
+        src = str(record.get("saddr", "")) if protocol in (1, 58) else format_endpoint(record.get("saddr"), record.get("sport"))
+        dst = str(record.get("daddr", "")) if protocol in (1, 58) else format_endpoint(record.get("daddr"), record.get("dport"))
+        if src:
+            args["src"] = src
+        if dst:
+            args["dst"] = dst
+        if pkt_len:
+            args["len"] = pkt_len
+        if rx_copy and copy_bytes:
+            args["copy"] = copy_bytes
+        if ip_id_hex:
+            args["ip_id"] = ip_id_hex
+        if protocol == 6:
+            if record.get("tcp_seq") is not None:
+                args["seq"] = record["tcp_seq"]
+            if record.get("tcp_ack") is not None:
+                args["ack"] = record["tcp_ack"]
+            args["flags"] = flags_str
+        elif dns_id_hex:
+            args["dns_id"] = dns_id_hex
+        elif protocol in (1, 58):
+            if icmp_is_echo(protocol, record.get("icmp_type")) and record.get("icmp_id") is not None:
+                args["icmp"] = f"type={record.get('icmp_type')} code={record.get('icmp_code')} id={record.get('icmp_id')} seq={record.get('icmp_seq')}"
+            else:
+                args["icmp"] = f"type={record.get('icmp_type')} code={record.get('icmp_code')}"
+        if dropped and record.get("drop_reason") is not None:
+            dname = str(record.get("drop_reason_name") or "unknown")
+            args["drop_reason"] = f"{dname}({record['drop_reason']})"
+            if self.trace_detail and record.get("drop_location_id"):
+                args["drop_location_id"] = record["drop_location_id"]
+        if self.trace_detail:
+            args["stage"] = stage_raw
+            if record.get("skb_id"):
+                args["skb_id"] = record["skb_id"]
+            if nonzero_id(flow_id):
+                args["flow_id"] = flow_id
+            if nonzero_id(record.get("io_id")):
+                args["io_id"] = record["io_id"]
+            for k in ("cpu", "uid", "owner_tid", "owner_tgid", "owner_uid",
+                      "netns", "mark", "qdisc_qlen", "netdev_queue_state",
+                      "qdisc_flags", "qdisc_last_update_jiffies"):
+                if record.get(k) not in (None, 0, ""):
+                    args[k] = record[k]
+
         navigation_id = None
-        if socket and not self.trace_tags:
+        if socket and self.socket_overview:
             self.packet_navigation_serial += 1
             navigation_id = stable_uuid("socket-packet-navigation", self.packet_navigation_serial)
-            packet_record["navigation_id"] = f"{navigation_id:016x}"
-        packet_fields = (
-            "stage",
-            "packet_id",
-            "skb_id",
-            "flow_id",
-            "flow_tag",
-            "socket_id",
-            "io_id",
-            "call_id",
-            "io_evidence",
-            "submission_association",
-            "terminal",
-            "dropped",
-            "flow_anchor",
-            "cpu",
-            "uid",
-            "direction",
-            "owner_valid",
-            "owner_evidence",
-            "owner_tid",
-            "owner_tgid",
-            "owner_uid",
-            "owner_socket_id",
-            "ifname",
-            "ifindex",
-            "netns",
-            "proto_l3",
-            "proto_l4",
-            "saddr",
-            "daddr",
-            *protocol_fields,
-            "mark",
-            "ip_id",
-            "ip_id_hex",
-            "dns_transaction_id",
-            "dns_transaction_id_hex",
-            "tcp_seq",
-            "tcp_ack",
-            "tcp_flags",
-            "qdisc_qlen",
-            "netdev_queue_state",
-            "qdisc_flags",
-            "qdisc_last_update_jiffies",
-            "drop_reason",
-            "drop_location_id",
-            "navigation_id",
-        )
+            args["navigation_id"] = f"{navigation_id:016x}"
         self.event(
             int(record["ts_ns"]),
             source_track,
             TrackEvent.TYPE_INSTANT,
-            f"{tag} · {record['stage']}",
-            "anettrace.packet.drop"
-            if record.get("dropped")
-            else "anettrace.packet",
-            id_value(packet_id),
+            name,
+            "anettrace.packet.drop" if dropped else "anettrace.packet",
+            id_value(packet_id) if self.trace_detail else None,
             bool(record.get("terminal")),
-            # A connection groups related packets. Packet IDs keep the causal
-            # chain; the separate navigation ID terminates at this one mirror.
             correlation_id=id_value(flow_id),
             linked_flow_ids=(navigation_id,) if navigation_id else (),
-            annotations=(
-                packet_record,
-                packet_fields,
-            ),
+            annotations=(args, tuple(args.keys())),
         )
-
-        if socket and not self.trace_tags:
-            overview = dict(packet_record, socket_id=f"{socket:016x}",
+        if socket and self.socket_overview:
+            overview = dict(args, sock=f"{socket:016x}",
                             source_tid=int(record.get("tid", 0)),
                             source_tgid=int(record.get("tgid", 0)),
                             source_ts_ns=int(record["ts_ns"]), source_track_uuid=f"{source_track:016x}")
             self.event(
                 int(record["ts_ns"]), self.socket_packet_track(socket, record),
-                TrackEvent.TYPE_INSTANT, f"{tag} · {record['stage']}",
+                TrackEvent.TYPE_INSTANT, name,
                 "anettrace.socket.packet", flow_id=navigation_id, terminating_flow=True,
-                annotations=(overview, packet_fields + ("source_tid", "source_tgid",
-                                                        "source_ts_ns", "source_track_uuid")),
+                annotations=(overview, tuple(overview.keys())),
             )
 
     def export_packet_io_link(self, record: dict[str, Any]) -> None:
-        if self.trace_tags:
-            packet = nonzero_id(record.get("packet_id"))
-            call = nonzero_id(record.get("call_id"))
-            io = nonzero_id(record.get("io_id"))
-            if (not packet or not call or not io or record.get("direction") != "rx"
-                    or record.get("evidence") not in ("copy_attempt", "receive_release")):
-                return
-            if "proto_l4" in record or "packet_identity" in record:
-                if (int(record.get("proto_l4", 0) or 0) != 17
-                        or record.get("packet_identity") != "skb_instance"):
-                    return
-            else:
-                if packet not in self.udp_rx_anchors or self.udp_rx_anchors[packet] == int(record["ts_ns"]):
-                    return
-                if record.get("evidence") == "copy_attempt" and (io, call) not in self.rx_io_calls:
-                    return
-        record = self.chain_record(record)
-        copy_label = "packet copy attempt" if self.trace_tags else "packet copy to application"
-        name = ("packet submitted by call" if record.get("direction") == "tx"
-                else ("packet released by receive" if record.get("evidence") == "receive_release"
-                      else copy_label))
-        self.event(
-            int(record["ts_ns"]), self.thread_track(record),
-            TrackEvent.TYPE_INSTANT,
-            self.chain_name(record, name),
-            "anettrace.io.link",
-            linked_flow_ids=tuple(id_value(str(record[key]))
-                                  for key in ("packet_id", "io_id", "call_id")
-                                  if record.get(key) and id_value(str(record[key]))),
-            annotations=(record, tuple(k for k in record
-                                      if k not in ("schema", "type", "ts_ns", "task"))),
-        )
+        # Packet and APP-RX events already carry call_id directly; avoid duplicate glue triangles.
+        return
 
     def export_socket_flow_link(self, record: dict[str, Any]) -> None:
-        record = self.chain_record(record)
-        self.event(
-            int(record["ts_ns"]), self.socket_track(str(record["socket_id"]), record),
-            TrackEvent.TYPE_INSTANT, f"socket associated · {record.get('flow_tag', 'flow')}",
-            "anettrace.socket.flow",
-            linked_flow_ids=tuple(nonzero_id(record.get(key)) or 0
-                                  for key in ("socket_id", "flow_id")),
-            annotations=(record, tuple(k for k in record
-                                      if k not in ("schema", "type", "ts_ns", "task"))),
-        )
+        return
 
     def export_io_complete(self, record: dict[str, Any]) -> None:
-        record = self.chain_record(record)
-        if record.get("incomplete"):
-            for key in ("result", "bytes", "error"):
-                record.pop(key, None)
-        self.event(
-            int(record["ts_ns"]), self.thread_track(record), TrackEvent.TYPE_INSTANT,
-            self.chain_name(record, "write completed" if record.get("direction") == "tx"
-                            else "read completed"), "anettrace.io.complete",
-            flow_id=nonzero_id(record.get("io_id")), terminating_flow=True,
-            linked_flow_ids=(nonzero_id(record.get("call_id")) or 0,),
-            annotations=(record, tuple(k for k in record
-                                      if k not in ("schema", "type", "ts_ns", "task"))),
-        )
+        return
 
     def export_rx_handoff(self, record: dict[str, Any]) -> None:
+        if self.trace_tags:
+            return
         record = self.chain_record(record)
+        tag = str(record.get("flow_tag", ""))
+        src = format_endpoint(record.get("saddr"), record.get("sport"))
+        dst = format_endpoint(record.get("daddr"), record.get("dport"))
+        args: dict[str, Any] = {}
+        if nonzero_id(record.get("socket_id")):
+            args["sock"] = record["socket_id"]
+        if tag:
+            args["flow"] = tag
+        if src:
+            args["src"] = src
+        if dst:
+            args["dst"] = dst
         self.event(
-            int(record["ts_ns"]), self.thread_track(record), TrackEvent.TYPE_INSTANT,
-            self.chain_name(record, "socket readable"),
-            "anettrace.rx.handoff",
-            # The readable callback proves socket readiness, not which packet
-            # triggered it or which application thread was actually woken.
-            linked_flow_ids=(nonzero_id(record.get("socket_id")) or 0,),
-            annotations=(record, tuple(k for k in record
-                                      if k not in ("schema", "type", "ts_ns", "task"))),
+            int(record["ts_ns"]), self.thread_net_track(record), TrackEvent.TYPE_INSTANT,
+            f"RDY {tag or 'sock'}", "anettrace.rx.handoff",
+            annotations=(args, tuple(args.keys())),
         )
 
     def export_connect_event(self, record: dict[str, Any]) -> None:
@@ -911,9 +935,19 @@ class PerfettoExporter:
         )
 
     def export_flow_start(self, record: dict[str, Any]) -> None:
+        if not self.trace_detail:
+            return
         flow_id = str(record["flow_id"])
         flow_record = dict(record)
         flow_record["flow_tag"] = self.flow_label(flow_id, record)
+        args: dict[str, Any] = {
+            "flow": flow_record["flow_tag"],
+            "flow_id": flow_id,
+            "src": format_endpoint(record.get("local_addr"), record.get("local_port")),
+            "dst": format_endpoint(record.get("remote_addr"), record.get("remote_port")),
+        }
+        if nonzero_id(record.get("socket_id")):
+            args["sock"] = record["socket_id"]
         self.event(
             int(record["ts_ns"]),
             self.flow_track(flow_id, flow_record),
@@ -922,44 +956,23 @@ class PerfettoExporter:
             "anettrace.flow",
             flow_id=id_value(flow_id),
             correlation_id=id_value(flow_id),
-            annotations=(
-                flow_record,
-                (
-                    "flow_id",
-                    "tuple_id",
-                    "netns",
-                    "start_reason",
-                    "flow_tag",
-                    "protocol",
-                    "socket_id",
-                    "owner_tid",
-                    "owner_tgid",
-                    "owner_uid",
-                    "local_addr",
-                    "local_port",
-                    "remote_addr",
-                    "remote_port",
-                ),
-            ),
+            annotations=(args, tuple(k for k, v in args.items() if v)),
         )
         self.active_flows.add(flow_id)
 
     def export_flow_end(self, record: dict[str, Any]) -> None:
+        if not self.trace_detail:
+            return
         flow_id = str(record["flow_id"])
-        flow_record = dict(record)
-        flow_record["flow_tag"] = self.flow_label(flow_id, record)
         track = self.flow_tracks.get(flow_id)
         if track is None:
-            track = self.flow_track(flow_id, flow_record)
-            self.event(
-                int(record.get("first_ts_ns", record["ts_ns"])),
-                track,
-                TrackEvent.TYPE_SLICE_BEGIN,
-                flow_record["flow_tag"],
-                "anettrace.flow",
-                flow_id=id_value(flow_id),
-                correlation_id=id_value(flow_id),
-            )
+            return
+        args: dict[str, Any] = {"dur_us": int(record.get("duration_ns", 0)) // 1000}
+        for key in ("tx_bytes", "rx_bytes", "tx_packets", "rx_packets", "end_reason"):
+            if record.get(key) not in (None, 0, ""):
+                args[key] = record[key]
+        if record.get("incomplete"):
+            args["incomplete"] = True
         self.event(
             int(record["ts_ns"]),
             track,
@@ -967,54 +980,28 @@ class PerfettoExporter:
             category="anettrace.flow",
             flow_id=id_value(flow_id),
             terminating_flow=True,
-            correlation_id=id_value(flow_id),
-            annotations=(
-                flow_record,
-                (
-                    "flow_id",
-                    "byte_scope",
-                    "duration_ns",
-                    "tx_bytes",
-                    "rx_bytes",
-                    "tx_packets",
-                    "rx_packets",
-                    "owner_tid",
-                    "owner_tgid",
-                    "owner_uid",
-                    "local_addr",
-                    "local_port",
-                    "remote_addr",
-                    "remote_port",
-                    "end_reason",
-                    "incomplete",
-                ),
-            ),
+            annotations=(args, tuple(args.keys())),
         )
         self.active_flows.discard(flow_id)
 
     def export_io_start(self, record: dict[str, Any], direction: str) -> None:
+        if not self.trace_detail:
+            return
         record = self.chain_record(record)
         key = (direction, str(record.get("io_id") or record["stage"]), int(record["tid"]))
-        track = self.thread_track(record)
+        track = self.thread_net_track(record)
         category = f"anettrace.{direction}.{'write' if direction == 'tx' else 'read'}"
-        if nonzero_id(record.get("socket_id")) and nonzero_id(record.get("io_id")):
-            link = dict(record, evidence="protocol_call_socket")
-            name = "socket I/O"
-            if record.get("flow_tag"):
-                name += f" · {record['flow_tag']}"
-            self.event(
-                int(record["ts_ns"]), self.socket_track(str(record["socket_id"]), record),
-                TrackEvent.TYPE_INSTANT, name, "anettrace.socket.io",
-                linked_flow_ids=(id_value(str(record["socket_id"])), id_value(str(record["io_id"]))),
-                annotations=(link, ("socket_id", "flow_id", "flow_tag", "io_id", "call_id", "evidence")),
-            )
         if key in self.pending_io:
-            self.event(
-                int(record["ts_ns"]),
-                self.pending_io[key],
-                TrackEvent.TYPE_SLICE_END,
-                category=category,
-            )
+            self.event(int(record["ts_ns"]), self.pending_io[key], TrackEvent.TYPE_SLICE_END, category=category)
+        args: dict[str, Any] = {}
+        if nonzero_id(record.get("io_id")):
+            args["io_id"] = record["io_id"]
+        if nonzero_id(record.get("call_id")):
+            args["call"] = record["call_id"]
+        if nonzero_id(record.get("socket_id")):
+            args["sock"] = record["socket_id"]
+        if record.get("flow_tag"):
+            args["flow"] = record["flow_tag"]
         self.event(
             int(record["ts_ns"]),
             track,
@@ -1023,56 +1010,33 @@ class PerfettoExporter:
             category,
             flow_id=id_value(str(record["io_id"])) if record.get("io_id") else None,
             linked_flow_ids=(nonzero_id(record.get("call_id")) or 0,),
-            annotations=(
-                record,
-                (
-                    "io_id",
-                    "call_id",
-                    "association",
-                    "socket_id",
-                    "flow_id",
-                    "flow_tag",
-                    "protocol",
-                    "cpu",
-                    "uid",
-                    "owner_tid",
-                    "owner_tgid",
-                    "owner_uid",
-                ),
-            ),
+            annotations=(args, tuple(args.keys())),
         )
         self.pending_io[key] = track
 
     def export_io_end(self, record: dict[str, Any], direction: str) -> None:
+        if not self.trace_detail:
+            return
         record = self.chain_record(record)
-        if record.get("incomplete"):
-            for key in ("result", "bytes", "error"):
-                record.pop(key, None)
         key = (direction, str(record.get("io_id") or record["stage"]), int(record["tid"]))
         track = self.pending_io.pop(key, None)
         if track is None:
             return
         category = f"anettrace.{direction}.{'write' if direction == 'tx' else 'read'}"
+        args: dict[str, Any] = {}
+        if record.get("incomplete"):
+            args["incomplete"] = True
+        else:
+            if record.get("bytes"):
+                args["bytes"] = record["bytes"]
+            if record.get("error"):
+                args["error"] = format_errno_short(int(record["error"]))
         self.event(
             int(record["ts_ns"]),
             track,
             TrackEvent.TYPE_SLICE_END,
             category=category,
-            annotations=(
-                record,
-                (
-                    "io_id",
-                    "call_id",
-                    "association",
-                    "socket_id",
-                    "flow_id",
-                    "flow_tag",
-                    "result",
-                    "bytes",
-                    "error",
-                    "incomplete",
-                ),
-            ),
+            annotations=(args, tuple(args.keys())) if args else None,
         )
 
     def export_network_syscall(self, record: dict[str, Any]) -> None:
@@ -1081,37 +1045,53 @@ class PerfettoExporter:
         end = int(record["ts_ns"])
         if end < start:
             raise ValueError("network syscall ends before it starts")
-        tgid, tid = int(record.get("tgid", 0)), int(record.get("tid", 0))
-        parent = self.thread_track(record)
-        track = stable_uuid("network-syscalls", tgid, tid)
-        self.descriptor(track, "Network syscalls", parent)
-        name = str(record["syscall"])
-        if record.get("flow_tag"):
-            name += " · " + str(record["flow_tag"])
-        name += f" · fd={record.get('fd', -1)}"
-        args = dict(record, end_ts_ns=end, duration_ns=end - start)
-        if not record.get("requested_valid"):
-            args.pop("requested_bytes", None)
-        if record.get("incomplete"):
-            for key in ("result", "bytes", "error"):
-                args.pop(key, None)
-        self.event(start, track, TrackEvent.TYPE_SLICE_BEGIN, name,
-                   "anettrace.syscall",
-                   flow_id=id_value(str(record["call_id"])) if record.get("call_id") else None,
-                   annotations=(args, tuple(k for k in args if k not in ("schema", "type"))))
+        track = self.thread_net_track(record)
+        syscall = str(record["syscall"])
+        dir_tag = "TX" if syscall.startswith(("send", "write")) else "RX"
+        tag = str(record.get("flow_tag", ""))
+        incomplete = bool(record.get("incomplete"))
+        error = int(record.get("error", 0) or 0)
+        batch = record.get("result_unit") == "messages"
+        if incomplete:
+            outcome = "incomplete"
+        elif error:
+            outcome = format_errno_short(error)
+        elif batch:
+            outcome = f"{record.get('result', 0)}msg"
+        else:
+            outcome = f"{int(record.get('bytes', 0) or 0)}B"
+        name = f"{dir_tag} {syscall} {tag} ({outcome})" if tag else f"{dir_tag} {syscall} fd={record.get('fd', -1)} ({outcome})"
+        args: dict[str, Any] = {}
+        if nonzero_id(record.get("call_id")):
+            args["call"] = record["call_id"]
+        if nonzero_id(record.get("socket_id")):
+            args["sock"] = record["socket_id"]
+        if tag:
+            args["flow"] = tag
+        if record.get("fd") is not None:
+            args["fd"] = record["fd"]
+        if record.get("requested_valid"):
+            args["req"] = record.get("requested_bytes")
+        if incomplete:
+            args["incomplete"] = True
+        elif error:
+            args["error"] = format_errno_short(error)
+        elif batch:
+            args["result"] = record.get("result")
+        else:
+            args["bytes"] = int(record.get("bytes", 0) or 0)
+        args["dur_us"] = (end - start) // 1000
+        for wk in ("wakeup_status", "waking_ts_ns", "wakeup_ts_ns", "run_start_ts_ns",
+                   "waking_cpu", "run_cpu", "waking_context", "waker_tid", "waker_tgid", "waker_task"):
+            if record.get(wk) not in (None, "", 0):
+                args[wk] = record[wk]
+        self.event(
+            start, track, TrackEvent.TYPE_SLICE_BEGIN, name,
+            "anettrace.syscall",
+            flow_id=id_value(str(record["call_id"])) if (self.trace_detail and record.get("call_id")) else None,
+            annotations=(args, tuple(args.keys())),
+        )
         self.event(end, track, TrackEvent.TYPE_SLICE_END, category="anettrace.syscall")
-        if self.trace_tags:
-            return
-        # Perfetto anchors duration END flows to the start of the duration.
-        # Use an explicit return point so receive packet -> copy -> return edges
-        # follow the observed order and expose the actual syscall result.
-        return_name = f"{record['syscall']} returned"
-        if record.get("flow_tag"):
-            return_name += f" · {record['flow_tag']}"
-        self.event(end, track, TrackEvent.TYPE_INSTANT, return_name,
-                   "anettrace.syscall.complete", flow_id=nonzero_id(record.get("call_id")),
-                   terminating_flow=True,
-                   annotations=(args, tuple(k for k in args if k not in ("schema", "type"))))
 
     def export_meta_event(self, record: dict[str, Any]) -> None:
         self.descriptor(self.global_track, "Anettrace metadata")
@@ -1179,6 +1159,8 @@ class PerfettoExporter:
                 self.export_connect_event(record)
             elif record_type in ("lost_events", "trace_end", "rx_context", "probe_status"):
                 if record_type == "trace_end" and record.get("ts_ns"):
+                    for socket_id in tuple(self.socket_state_active):
+                        self._close_socket_state(socket_id, int(record["ts_ns"]))
                     for socket_id in tuple(self.socket_lifetimes):
                         self.event(
                             int(record["ts_ns"]),
@@ -1216,7 +1198,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("input", type=Path, help="Anettrace JSONL event file")
     parser.add_argument("output", type=Path, help="output Perfetto .pftrace file")
     parser.add_argument("--trace-tags", action="store_true",
-                        help="minimal network tags with full packet details and socket creation, without arrows")
+                        help="minimal network tags without arrows or extra tracks")
+    parser.add_argument("--trace-detail", action="store_true",
+                        help="detailed network stages and kernel metadata")
+    parser.add_argument("--socket-overview", action="store_true",
+                        help="emit per-socket TX/RX mirror tracks")
     return parser.parse_args()
 
 
@@ -1224,7 +1210,12 @@ def main() -> int:
     args = parse_args()
     try:
         records = read_records(args.input)
-        encoded = PerfettoExporter(records, trace_tags=args.trace_tags).serialize()
+        encoded = PerfettoExporter(
+            records,
+            trace_tags=args.trace_tags,
+            trace_detail=args.trace_detail,
+            socket_overview=args.socket_overview,
+        ).serialize()
         args.output.write_bytes(encoded)
     except (OSError, ValueError, KeyError) as error:
         print(f"error: {error}", file=sys.stderr)

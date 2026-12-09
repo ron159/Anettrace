@@ -21,7 +21,7 @@ def main():
         (["--traffic-ui", "--interval", "3601"], "--interval must be between 1 and 3600 seconds"),
         (["--traffic-ui", "--basic"], "--traffic cannot be combined with packet or socket trace modes"),
         (["--traffic-ui", "--perfetto-events", "/tmp/unused-events.jsonl"], "--traffic cannot be combined with --perfetto-events"),
-        (["--traffic-ui", "--capture-trace", "--trace-profile", "invalid"], "--trace-profile must be full or sched"),
+        (["--traffic-ui", "--capture-trace", "--trace-profile", "invalid"], "--trace-profile must be ui, sched, or full"),
         (["--capture-trace", "--system-trace-only", "--traffic-ui"], "--system-trace-only cannot be combined with --traffic-ui"),
     ]
     for options, expected in cases:

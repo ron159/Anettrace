@@ -347,6 +347,7 @@ static inline int probe_parse_l3(struct sk_buff *skb, pkt_args_t *args,
 			return -1;
 #endif
 		pkt->proto_l4 = _(ipv6->nexthdr);
+		pkt->pkt_len = bpf_ntohs(_C(ipv6, payload_len)) + sizeof(*ipv6);
 		l4 = l4 ?: l3 + sizeof(*ipv6);
 	} else {
 		struct iphdr *ipv4 = l3;
@@ -370,6 +371,7 @@ static inline int probe_parse_l3(struct sk_buff *skb, pkt_args_t *args,
 			return -1;
 
 		pkt->proto_l4 = _(ipv4->protocol);
+		pkt->pkt_len = (u16)len;
 		pkt->l3.ipv4.saddr = saddr;
 		pkt->l3.ipv4.daddr = daddr;
 		pkt->l3.ipv4.id = bpf_ntohs(_C(ipv4, id));
@@ -579,6 +581,7 @@ static inline int probe_parse_skb_sk(struct sock *sk, struct sk_buff *skb,
 
 	pkt->proto_l3 = l3_proto;
 	pkt->proto_l4 = l4_proto;
+	pkt->pkt_len = (u16)_C(skb, len);
 
 	/* The TCP header is set, and we can parse it from the skb */
 	trans_header = _C(skb, transport_header);
@@ -677,14 +680,15 @@ static __always_inline int probe_parse_skb(struct sk_buff *skb, struct sock *sk,
 		}
 		l3 = ctx->data + ctx->network_header;
 	} else if (ctx->network_header && ctx->mac_header >= ctx->network_header) {
-		/* For tun device, mac header is the same to network header.
-		 * For this case, we assume that this is a IP packet.
-		 *
-		 * For vxlan device, mac header may be inner mac, and the
-		 * network header is outer, which make mac > network.
+		/* For raw-IP / tun / rmnet devices, mac header equals network header.
+		 * Respect skb->protocol (and IP version fallback) for IPv4 & IPv6.
 		 */
 		l3 = ctx->data + ctx->network_header;
-		l3_proto = ETH_P_IP;
+		l3_proto = bpf_ntohs(_C(skb, protocol));
+		if (l3_proto != ETH_P_IP && l3_proto != ETH_P_IPV6) {
+			u8 ver = _(*(u8 *)l3) >> 4;
+			l3_proto = ver == 6 ? ETH_P_IPV6 : ETH_P_IP;
+		}
 	} else {
 		/* mac header is set properly, we can use it directly. */
 		struct ethhdr *eth = ctx->data + ctx->mac_header;

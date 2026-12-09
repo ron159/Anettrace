@@ -50,14 +50,18 @@ typedef struct { const char *name; unsigned status; } trace_t;
 static FILE *native_file;
 static u64 export_salt=123;
 static bool native_failed, native_sequence_started;
-static struct { struct { bool trace_detail, trace_tags, connect_diagnostics; } args; } trace_ctx;
+static struct { struct { bool trace_detail, trace_tags, socket_overview, connect_diagnostics; } args; } trace_ctx;
+static char *get_drop_reason(int index) { (void)index; return NULL; }
 '''
         structures = "".join(declaration(source, name) for name in (
             "enum native_track_kind", "struct native_track", "struct proto_buffer",
             "struct native_packet", "struct native_packet_queue", "struct flow_state",
             "struct native_packet_overview", "struct native_packet_owner"))
-        state = source[source.index("static struct native_packet_overview *native_overview_head"):
-                       source.index("static struct native_track *native_tracks")]
+        intern_start = source.index("static const char *const native_interned_categories[] = {")
+        intern_end = source.index("static void native_emit_interned_data(void)\n{")
+        state = source[intern_start:intern_end]
+        state += source[source.index("static struct native_packet_overview *native_overview_head"):
+                        source.index("static struct native_track *native_tracks")]
         state += r'''
 static struct native_track *native_tracks;
 static size_t native_track_count, native_track_capacity;
@@ -78,15 +82,19 @@ static const char *trace_event_name(const trace_t *trace, const void *event) { r
             "hash_bytes", "object_id", "native_uuid", "socket_instance_id", "packet_id",
             "native_packet_queue_free", "native_packet_queue_append", "native_packet_queue_write",
             "native_ring_evict", "native_ring_prune_all", "native_write_packet_at",
-            "native_write_packet", "native_sequence_packet", "native_find_track", "native_add_track",
-            "native_descriptor", "native_process_track", "native_thread_track", "native_socket_track",
+            "native_write_packet", "native_sequence_packet", "native_emit_interned_data",
+            "native_find_track", "native_add_track",
+            "native_descriptor", "native_process_track", "native_thread_track",
+            "native_thread_net_track", "native_socket_track",
             "native_clock_snapshot",
-            "ipv6_is_v4_mapped", "packet_addresses", "native_event_start", "native_event_flow",
+            "ipv6_is_v4_mapped", "packet_addresses", "format_tcp_flags", "format_endpoint",
+            "format_drop_reason", "native_event_start", "native_event_flow",
             "native_event_correlation", "native_annotation_string", "native_annotation_uint",
             "native_annotation_bool", "native_annotation_id", "native_event_write", "direction_name",
             "packet_is_icmp", "packet_is_icmp_echo", "flow_label_prefix", "format_flow_label",
             "format_packet_flow_label", "packet_submission_ids", "flow_packet_anchor",
-            "packet_trace_terminal", "native_socket_packet_track", "native_packet_overview_flush_one",
+            "packet_trace_terminal", "trace_is_rx_copy", "native_socket_packet_track",
+            "native_packet_overview_flush_one",
             "native_packet_overview_flush", "native_packet_overview_slot_pending",
             "native_packet_overview_observe", "native_packet_overview_queue",
             "native_packet_overview_reset", "native_export_packet_event", "flow_set_owner")
@@ -116,9 +124,12 @@ int main(int argc,char **argv) {
     assert(argc==3);
     native_file=fopen(argv[1],"wb"); assert(native_file);
     const u64 base=10000000000ULL;
+    native_emit_interned_data();
     native_clock_snapshot(base,base,base);
     trace_ctx.args.trace_tags=!strcmp(argv[2],"tags");
-    if (!strcmp(argv[2],"late") || trace_ctx.args.trace_tags) {
+    trace_ctx.args.socket_overview=!trace_ctx.args.trace_tags && strcmp(argv[2],"default_off");
+    trace_ctx.args.trace_detail=trace_ctx.args.socket_overview;
+    if (!strcmp(argv[2],"late") || !strcmp(argv[2],"default_off") || trace_ctx.args.trace_tags) {
         /* Same skb crosses two local sockets: direction-specific evidence. */
         detail_event_t rx=sample(1,base,PACKET_DIRECTION_RX,0);
         emit(rx,"ip_rcv");
@@ -227,17 +238,30 @@ int main(int argc,char **argv) {
         result = subprocess.run([str(self.binary), str(path), scenario], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         trace = Trace.FromString(path.read_bytes())
+        cat_table = {}
+        ann_table = {}
+        for p in trace.packet:
+            if p.HasField("interned_data"):
+                for c in p.interned_data.event_categories:
+                    cat_table[c.iid] = c.name
+                for a in p.interned_data.debug_annotation_names:
+                    ann_table[a.iid] = a.name
+        self._cat_table = cat_table
+        self._ann_table = ann_table
         events = [(p.timestamp, p.track_event) for p in trace.packet if p.HasField("track_event")]
         return path, trace, events, json.loads(result.stdout)
 
-    @staticmethod
-    def args(event):
-        return {arg.name: arg.string_value for arg in event.debug_annotations}
+    def cats(self, event):
+        return list(event.categories) + [self._cat_table.get(i, "") for i in event.category_iids]
+
+    def args(self, event):
+        return {(arg.name or self._ann_table.get(arg.name_iid, "")): arg.string_value
+                for arg in event.debug_annotations}
 
     def test_deferred_rx_direct_tx_unknown_and_navigation_import(self):
         path, trace, events, counts = self.run_case("late")
-        raw = [(ts, e) for ts, e in events if list(e.categories) == ["anettrace.packet"]]
-        mirrors = [(ts, e) for ts, e in events if list(e.categories) == ["anettrace.socket.packet"]]
+        raw = [(ts, e) for ts, e in events if self.cats(e) == ["anettrace.packet"]]
+        mirrors = [(ts, e) for ts, e in events if self.cats(e) == ["anettrace.socket.packet"]]
         self.assertEqual(len(raw), 4)
         self.assertEqual(counts["mirrored"], 4)
         self.assertEqual(len(mirrors), 4)
@@ -253,12 +277,11 @@ int main(int argc,char **argv) {
             self.assertEqual(raw_ts, mirror_ts)
             self.assertIn(navigation, original.flow_ids)
             self.assertEqual(list(mirror.terminating_flow_ids), [navigation])
-            self.assertNotEqual(navigation, int(attrs["packet_id"], 16))
+            self.assertNotEqual(navigation, int(attrs["pkt"], 16))
             self.assertEqual(attrs["source_tid"], "778")
             self.assertEqual(attrs["source_tgid"], "777")
             self.assertEqual(int(attrs["source_track_uuid"], 16), original.track_uuid)
             self.assertEqual(attrs["source_ts_ns"], str(raw_ts))
-            self.assertEqual(sum(a.name == "socket_id" for a in mirror.debug_annotations), 1)
             lane = descriptors[mirror.track_uuid]
             socket = descriptors[lane.parent_uuid]
             parent = descriptors[socket.parent_uuid]
@@ -271,7 +294,7 @@ int main(int argc,char **argv) {
             rows = list(processor.query("""
                 SELECT source.ts source_ts, target.ts target_ts,
                        EXTRACT_ARG(target.arg_set_id, 'debug.source_tid') source_tid,
-                       EXTRACT_ARG(target.arg_set_id, 'debug.socket_id') socket_id
+                       EXTRACT_ARG(target.arg_set_id, 'debug.sock') sock
                 FROM flow JOIN slice source ON source.id=flow.slice_out
                 JOIN slice target ON target.id=flow.slice_in
                 WHERE target.category='anettrace.socket.packet'
@@ -280,34 +303,35 @@ int main(int argc,char **argv) {
             for row in rows:
                 self.assertEqual(row.source_ts, row.target_ts)
                 self.assertEqual(str(row.source_tid), "778")
-                self.assertNotEqual(row.socket_id, "0000000000000000")
+                self.assertNotEqual(row.sock, "0000000000000000")
             errors = list(processor.query("SELECT name,value FROM stats WHERE severity='error' AND value>0"))
             self.assertFalse(errors, errors)
 
-    def test_tags_keep_late_socket_evidence_on_original_packets_without_mirrors(self):
-        _, _, baseline, _ = self.run_case("late")
-        expected = [self.args(e)["socket_id"] for _, e in baseline
-                    if "anettrace.socket.packet" in e.categories]
-        path, trace, events, counts = self.run_case("tags")
-        packets = [e for _, e in events if "anettrace.packet" in e.categories]
-        self.assertEqual(len(packets), 4)
-        self.assertEqual([self.args(e)["socket_id"] for e in packets], expected)
-        self.assertEqual(counts["mirrored"], 0)
-        self.assertTrue(all(not e.flow_ids and not e.terminating_flow_ids for _, e in events))
-        for event in packets:
-            args = self.args(event)
-            self.assertEqual(args["ip_id"], "4660")
-            self.assertEqual(args["ip_id_hex"], "0x1234")
-            self.assertEqual(sum(a.name == "socket_id" for a in event.debug_annotations), 1)
-        descriptors = [p.track_descriptor.name for p in trace.packet if p.HasField("track_descriptor")]
-        self.assertNotIn("RX packets", descriptors)
-        self.assertNotIn("TX packets", descriptors)
-        with TraceProcessor(trace=str(path)) as processor:
-            self.assertEqual(list(processor.query("SELECT COUNT(*) n FROM flow"))[0].n, 0)
+    def test_default_off_and_tags_emit_no_mirrors_or_arrows(self):
+        for scenario in ("default_off", "tags"):
+            path, trace, events, counts = self.run_case(scenario)
+            packets = [e for _, e in events if "anettrace.packet" in self.cats(e)]
+            self.assertEqual(len(packets), 4)
+            self.assertEqual(counts["mirrored"], 0)
+            self.assertTrue(all(not e.flow_ids and not e.terminating_flow_ids for _, e in events))
+            for event in packets:
+                args = self.args(event)
+                self.assertEqual(args["ip_id"], "0x1234")
+                self.assertIn("pkt", args)
+                self.assertIn("src", args)
+                self.assertIn("dst", args)
+            descriptors = [p.track_descriptor.name for p in trace.packet if p.HasField("track_descriptor")]
+            self.assertNotIn("RX packets", descriptors)
+            self.assertNotIn("TX packets", descriptors)
+            self.assertIn("Network", descriptors)
+            with TraceProcessor(trace=str(path)) as processor:
+                self.assertEqual(list(processor.query("SELECT COUNT(*) n FROM flow"))[0].n, 0)
+                errors = list(processor.query("SELECT name,value FROM stats WHERE severity='error' AND value>0"))
+                self.assertFalse(errors, errors)
 
     def test_flow_endpoint_guard_and_owner_name(self):
         _, trace, events, counts = self.run_case("flow")
-        mirrors = [e for _, e in events if "anettrace.socket.packet" in e.categories]
+        mirrors = [e for _, e in events if "anettrace.socket.packet" in self.cats(e)]
         self.assertEqual(counts["mirrored"], 1)
         self.assertEqual(self.args(mirrors[0])["stage"], "flow_tx")
         descriptors = {p.track_descriptor.uuid: p.track_descriptor for p in trace.packet
@@ -319,14 +343,14 @@ int main(int argc,char **argv) {
 
     def test_conflicts_and_hash_collisions_do_not_guess_socket(self):
         _, _, events, counts = self.run_case("ambiguous")
-        mirrors = [e for _, e in events if "anettrace.socket.packet" in e.categories]
+        mirrors = [e for _, e in events if "anettrace.socket.packet" in self.cats(e)]
         self.assertEqual([self.args(e)["stage"] for e in mirrors], ["direct_wins"])
         self.assertEqual(counts["ambiguous"], 1)
         self.assertEqual(counts["unresolved"], 1)
 
     def test_capacity_flush_keeps_every_original_in_order(self):
         _, _, events, counts = self.run_case("pressure")
-        raw = [ts for ts, e in events if "anettrace.packet" in e.categories]
+        raw = [ts for ts, e in events if "anettrace.packet" in self.cats(e)]
         self.assertEqual(len(raw), 6)
         self.assertEqual(raw, sorted(raw))
         self.assertEqual(counts["capacity"], 2)
@@ -334,14 +358,14 @@ int main(int argc,char **argv) {
 
     def test_expired_other_packet_slot_does_not_block_unique_flow(self):
         _, _, events, counts = self.run_case("expired_slot")
-        mirrors = [e for _, e in events if "anettrace.socket.packet" in e.categories]
+        mirrors = [e for _, e in events if "anettrace.socket.packet" in self.cats(e)]
         self.assertEqual(counts["mirrored"], 1)
         self.assertEqual(self.args(mirrors[0])["stage"], "expired_slot_flow")
 
     def test_timeout_preserves_original_without_late_guess(self):
         _, _, events, counts = self.run_case("timeout")
-        raw = [e for _, e in events if "anettrace.packet" in e.categories]
-        mirrors = [e for _, e in events if "anettrace.socket.packet" in e.categories]
+        raw = [e for _, e in events if "anettrace.packet" in self.cats(e)]
+        mirrors = [e for _, e in events if "anettrace.socket.packet" in self.cats(e)]
         self.assertEqual(len(raw), 2)
         self.assertEqual([self.args(e)["stage"] for e in mirrors], ["later_known"])
         self.assertEqual(counts["unresolved"], 1)

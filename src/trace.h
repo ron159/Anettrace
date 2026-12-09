@@ -141,6 +141,7 @@ typedef struct trace_args {
 	bool ring_buffer;
 	bool trace_detail;
 	bool trace_tags;
+	bool socket_overview;
 	bool connect_diagnostics;
 	char *trace_profile;
 	char *perfetto_config;
@@ -257,6 +258,25 @@ static inline bool trace_is_usable(trace_t *t)
 static inline void trace_set_status(int func, int status)
 {
 	trace_ctx.bpf_args.trace_status[func] |= status;
+}
+
+static inline void trace_set_silent(int func)
+{
+	if (func >= 0 && func < TRACE_MAX)
+		trace_ctx.bpf_args.trace_silent[func >> 3] |= 1U << (func & 7);
+}
+
+static inline void trace_clear_silent(int func)
+{
+	if (func >= 0 && func < TRACE_MAX)
+		trace_ctx.bpf_args.trace_silent[func >> 3] &= ~(1U << (func & 7));
+}
+
+static inline bool trace_is_silent(int func)
+{
+	if (func < 0 || func >= TRACE_MAX)
+		return false;
+	return !!(trace_ctx.bpf_args.trace_silent[func >> 3] & (1U << (func & 7)));
 }
 
 static inline void trace_set_ret(trace_t *t)

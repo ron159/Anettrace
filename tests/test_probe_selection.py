@@ -28,7 +28,9 @@ static trace_t traces[2];
 static unsigned warnings, errors, prepared;
 static void prepare(void) { prepared++; }
 static struct { void (*prepare_traces)(void); } ops = {prepare};
-static struct { int mode; typeof(ops) *ops; } trace_ctx = {.ops=&ops};
+static struct { int mode; typeof(ops) *ops;
+    struct { bool trace_tags; } args;
+    struct { bool perfetto; } bpf_args; } trace_ctx = {.ops=&ops};
 #define trace_for_each(t) for (t=traces; t<traces+2; t++)
 #define pr_debug(...) ((void)0)
 #define pr_verb(...) ((void)0)

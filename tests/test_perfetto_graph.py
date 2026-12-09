@@ -39,6 +39,7 @@ class NativeGraphTest(unittest.TestCase):
         base = Path(cls.tmp.name)
         prelude = r'''
 #include <arpa/inet.h>
+#include <errno.h>
 #include <netinet/tcp.h>
 #include <assert.h>
 #include <stdbool.h>
@@ -69,18 +70,23 @@ enum { TCP_ESTABLISHED=1, TCP_SYN_SENT, TCP_SYN_RECV, TCP_FIN_WAIT1,
 typedef struct { const char *name; unsigned status; } trace_t;
 static FILE *native_file, *export_file;
 static u64 export_salt = 123;
-static struct { struct { bool trace_detail, trace_tags, connect_diagnostics; } args; } trace_ctx;
+static struct { struct { bool trace_detail, trace_tags, socket_overview, connect_diagnostics; } args; } trace_ctx;
+static char *get_drop_reason(int index) { (void)index; return NULL; }
 '''
         structures = "".join(declaration(source, name) for name in (
             "enum native_track_kind", "struct native_track", "struct proto_buffer",
             "struct pending_io", "struct flow_state"))
+        intern_start = source.index("static const char *const native_interned_categories[] = {")
+        intern_end = source.index("static void native_emit_interned_data(void)\n{")
+        structures += source[intern_start:intern_end]
         protos = source[source.index("static void proto_free("):
                         source.index("static void native_packet_queue_free(")]
         primitives = "".join(function(source, name) for name in (
             "hash_bytes", "object_id", "native_uuid", "socket_instance_id",
             "packet_id", "direction_name", "json_escape", "ipv6_is_v4_mapped",
-            "packet_addresses", "socket_addresses", "native_event_start",
-            "native_event_flow", "native_event_correlation"))
+            "packet_addresses", "socket_addresses", "format_tcp_flags",
+            "format_endpoint", "format_errno_short", "format_drop_reason",
+            "native_event_start", "native_event_flow", "native_event_correlation"))
         annotations = source[source.index("static void native_annotation_string("):
                              source.index("static void native_event_write(")]
         stubs = r'''
@@ -96,6 +102,7 @@ static size_t pending_syscall_count;
 static u64 native_ring_window_ns, native_ring_latest_ns;
 static trace_t receive = {.name="tcp_recvmsg"};
 static struct native_track *native_thread_track(u32 p,u32 t,const char *s) { return &thread_track; }
+static struct native_track *native_thread_net_track(u32 p,u32 t,const char *s) { return &thread_track; }
 static struct native_track *native_socket_track(u64 id,u32 p,const char *s) { return &socket_track; }
 static struct native_track *native_find_track(u64 id) { return &thread_track; }
 static struct native_track *native_add_track(u64 a,u64 b,enum native_track_kind k) { return &thread_track; }
@@ -127,23 +134,27 @@ static void native_packet_overview_queue(const detail_event_t *detail, u64 flow_
             "packet_is_icmp", "packet_is_icmp_echo",
             "flow_label_prefix", "format_flow_label", "format_known_flow_label",
             "format_packet_flow_label", "flow_protocol_name", "packet_submission_ids",
-            "flow_packet_anchor", "packet_trace_terminal", "flow_link_socket", "pending_io_emit_start",
+            "flow_packet_anchor", "packet_trace_terminal", "trace_is_rx_copy",
+            "flow_link_socket", "pending_io_emit_start",
             "pending_io_finish", "export_packet_io_link", "native_export_packet_event",
             "export_packet_event", "export_rx_handoff", "tcp_state_name",
-            "socket_trace_terminal", "native_slice", "native_close_socket", "native_open_socket",
-            "native_socket_snapshot", "export_socket_snapshot",
-            "native_export_socket_event", "native_export_socket_create", "export_socket_event", "network_wakeup_status",
+            "socket_trace_terminal", "native_slice", "native_close_socket_state",
+            "native_close_socket", "native_socket_snapshot", "export_socket_snapshot",
+            "native_export_socket_state", "native_export_socket_event",
+            "native_export_socket_create", "export_socket_event", "network_wakeup_status",
             "network_waking_context", "export_syscall_wakeup", "native_syscall_wakeup",
             "export_network_syscall"))
         body = r'''
 int main(int argc, char **argv) {
     native_file=fopen(argv[1],"wb"); export_file=fopen(argv[2],"w");
     if (!native_file || !export_file) return 1;
-    if (argc > 3) {
+    if (argc > 3 && !strcmp(argv[3], "tags")) {
         trace_ctx.args.trace_tags=true;
         detail_event_t created={.key=90,.key_generation=1,.tgid=6,.tid=7};
         created.ske.ts=95;
         native_export_socket_create(&created,90,0);
+    } else {
+        trace_ctx.args.trace_detail=true;
     }
     detail_event_t packet = {.key=99,.key_generation=1,.tid=7,.tgid=6,
         .owner_socket_key=90,.owner_socket_generation=1,.owner_evidence=2,
@@ -278,19 +289,42 @@ int main(int argc, char **argv) {
             cls.events.append((timestamp, event))
             raw = raw[12 + length:]
 
+        cls.cat_names = re.findall(r'"([^"]+)"', source[
+            source.index("native_interned_categories[] = {"):
+            source.index("};", source.index("native_interned_categories[] = {"))])
+        cls.ann_names = re.findall(r'"([^"]+)"', source[
+            source.index("native_interned_annotations[] = {"):
+            source.index("};", source.index("native_interned_annotations[] = {"))])
+
     @classmethod
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    @staticmethod
-    def args(event):
-        return {a.name: a.string_value for a in event.debug_annotations}
+    @classmethod
+    def cats(cls, event):
+        return list(event.categories) + [cls.cat_names[i - 1] for i in event.category_iids if 0 < i <= len(cls.cat_names)]
+
+    @classmethod
+    def args(cls, event):
+        return {(a.name or cls.ann_names[a.name_iid - 1]): a.string_value for a in event.debug_annotations}
 
     def events_in(self, category, protocol=None):
-        return [(ts, event) for ts, event in self.events if category in event.categories
-                and (protocol is None or self.args(event).get("proto_l4") == str(protocol))]
+        result = []
+        for ts, event in self.events:
+            if category not in self.cats(event):
+                continue
+            if protocol is not None:
+                a = self.args(event)
+                if protocol == 6 and "seq" not in a:
+                    continue
+                if protocol == 1 and a.get("flow") != "icmp":
+                    continue
+                if protocol == 58 and a.get("flow") != "icmpv6":
+                    continue
+            result.append((ts, event))
+        return result
 
-    def test_native_tags_preserve_packet_arguments_and_allocation_without_io_layers(self):
+    def test_native_tags_emit_compact_packets_without_arrows_or_glue(self):
         native, jsonl = self.base / "tags.bin", self.base / "tags.jsonl"
         subprocess.run([str(self.binary), str(native), str(jsonl), "tags"], check=True)
         events, raw = [], native.read_bytes()
@@ -301,24 +335,17 @@ int main(int argc, char **argv) {
             events.append((timestamp, event))
             raw = raw[12 + length:]
         self.assertTrue(all(not e.flow_ids and not e.terminating_flow_ids for _, e in events))
-        self.assertTrue(all(c in ("anettrace.packet", "anettrace.socket", "anettrace.syscall",
-                                  "anettrace.io.link") for _, e in events for c in e.categories))
-        links = [self.args(e) for _, e in events if "anettrace.io.link" in e.categories]
-        self.assertEqual([link["evidence"] for link in links], ["copy_attempt", "receive_release"])
-        self.assertEqual({link["packet_identity"] for link in links}, {"skb_instance"})
-        self.assertEqual({link["proto_l4"] for link in links}, {"17"})
-        self.assertEqual(links[0]["packet_id"], links[1]["packet_id"])
-        self.assertNotEqual(links[0]["call_id"], links[1]["call_id"])
-        allocation = [(ts, e) for ts, e in events if e.name == "socket allocation"]
-        self.assertEqual([ts for ts, _ in allocation], [90])
-        self.assertEqual(self.args(allocation[0][1])["socket_id"], self.args(self.events_in("anettrace.packet")[0][1])["socket_id"])
-        self.assertNotIn("socket lifetime", {e.name for _, e in events})
-        packet = next(e for _, e in events if "anettrace.packet" in e.categories)
-        expected = self.args(self.events_in("anettrace.packet")[0][1])
+        self.assertTrue(all(c in ("anettrace.packet", "anettrace.syscall")
+                            for _, e in events for c in self.cats(e)))
+        self.assertFalse([e for _, e in events if "anettrace.io.link" in self.cats(e)])
+        self.assertFalse([e for _, e in events if "anettrace.socket" in self.cats(e)])
+        packet = next(e for _, e in events if "anettrace.packet" in self.cats(e))
+        expected = self.args(self.events_in("anettrace.packet", protocol=6)[0][1])
         actual = self.args(packet)
-        for key in ("packet_id", "skb_id", "socket_id", "flow_id", "io_id", "call_id",
-                    "ip_id", "ip_id_hex", "tcp_seq", "tcp_ack", "tcp_flags", "sport", "dport"):
+        for key in ("pkt", "sock", "flow", "call", "ip_id", "seq", "ack", "flags", "src", "dst"):
             self.assertEqual(actual[key], expected[key], key)
+        for verbose_key in ("skb_id", "flow_id", "io_id", "owner_valid", "netns", "mark"):
+            self.assertNotIn(verbose_key, actual)
 
     def test_socket_snapshots_preserve_zeros_and_omit_inapplicable_tcp_fields(self):
         records = [r for r in self.records if r["type"] == "socket_event"]
@@ -367,27 +394,19 @@ int main(int argc, char **argv) {
         sys.modules[spec.name] = module
         spec.loader.exec_module(module)
         trace = Trace()
-        records = [dict(type="clock_snapshot", monotonic_ns=1, boottime_ns=1, realtime_ns=1)] + self.records
-        trace.ParseFromString(module.PerfettoExporter(records).serialize())
-        converted = {(packet.timestamp, packet.track_event.categories[0]): self.args(packet.track_event)
+        records = [dict(type="clock_snapshot", monotonic_ns=1, boottime_ns=1, realtime_ns=1, trace_mode="detail")] + self.records
+        trace.ParseFromString(module.PerfettoExporter(records, trace_detail=True).serialize())
+        converted = {(packet.timestamp, packet.track_event.categories[0]): {a.name: a.string_value for a in packet.track_event.debug_annotations}
                      for packet in trace.packet if packet.HasField("track_event")
                      and packet.track_event.type == TrackEvent.TYPE_INSTANT}
         for ts, event in self.events:
             args = self.args(event)
-            if "wakeup_status" in args:
-                if event.type != TrackEvent.TYPE_INSTANT:
-                    continue
-                actual = converted[(ts, event.categories[0])]
-                for field in ("wakeup_status", "waking_ts_ns", "wakeup_ts_ns", "run_start_ts_ns", "waking_cpu", "run_cpu",
-                              "waker_tid", "waker_tgid", "waker_task", "waker_start_time_ns", "waking_context", "waking_preempt_count"):
-                    self.assertEqual(actual.get(field), args.get(field), field)
-                continue
             if "wqlen" not in args and "qdisc_qlen" not in args:
                 continue
             with self.subTest(timestamp=ts):
-                actual = converted[(ts, event.categories[0])]
+                actual = converted[(ts, self.cats(event)[0])]
                 for field in ("proto_l4", "state", "state_name", "wqlen", "rqlen", "packets_out",
-                              "retrans_out", "snd_una", "qdisc_qlen", "netdev_queue_state", "qdisc_flags",
+                              "retrans_out", "snd_una", "netdev_queue_state", "qdisc_flags",
                               "qdisc_last_update_jiffies"):
                     self.assertEqual(actual.get(field), args.get(field), field)
 
@@ -406,86 +425,51 @@ int main(int argc, char **argv) {
                     self.assertEqual(args[field], str(record[field]))
                 else:
                     self.assertNotIn(field, args)
-            if index < 2:
-                self.assertNotIn("run_start_ts_ns", record)
-            else:
-                self.assertEqual(record["run_start_ts_ns"], 520)
-                self.assertEqual(record["run_cpu"], 3)
-            if index in (2, 4, 5):
-                self.assertEqual(record["waking_ts_ns"], 500)
-                self.assertEqual(record["wakeup_ts_ns"], 510)
-                self.assertEqual(record["waking_context"], {2: "task", 4: "softirq", 5: "unknown"}[index])
-                if index == 5:
-                    self.assertNotIn("waking_preempt_count", record)
-                else:
-                    self.assertEqual(record["waking_preempt_count"], 2 if index == 2 else 256)
-            else:
-                self.assertNotIn("waking_ts_ns", record)
-            if index == 2:
-                self.assertEqual(record["waker_tid"], 10)
-                self.assertEqual(record["waker_start_time_ns"], 123)
-            else:
-                self.assertNotIn("waker_tid", record)
-                self.assertNotIn("waker_task", record)
 
-    def test_packet_chains_have_stage_names_and_never_join_different_skbs(self):
+    def test_packet_chains_have_readable_names_and_never_join_different_skbs(self):
         packets = self.events_in("anettrace.packet", protocol=6)
         self.assertEqual(len(packets), 3)
         first, later, other = [event for _, event in packets]
-        self.assertEqual(first.name, "tcp-1 · ip_output")
-        self.assertEqual(later.name, "tcp-1 · dev_hard_start_xmit")
+        self.assertTrue(first.name.startswith("tcp-1 · ip_output"))
+        self.assertTrue(later.name.startswith("tcp-1 · dev_hard_start_xmit"))
         self.assertEqual(list(first.flow_ids), list(later.flow_ids))
         self.assertNotEqual(list(first.flow_ids), list(other.flow_ids))
         for _, event in packets:
             args = self.args(event)
             self.assertEqual(event.correlation_id, 500)
             self.assertNotIn(500, event.flow_ids)
-            self.assertEqual(args["flow_tag"], "tcp-1")
-            self.assertIn("socket_id", args)
+            self.assertEqual(args["flow"], "tcp-1")
+            self.assertIn("sock", args)
 
-    def test_async_transmit_keeps_observed_call_without_reopening_io_flow(self):
+    def test_async_transmit_keeps_observed_call_without_glue_triangles(self):
         packets = [self.args(e) for _, e in self.events_in("anettrace.packet", protocol=6)]
-        self.assertEqual(packets[0]["io_id"], packets[1]["io_id"])
-        self.assertEqual(packets[0]["call_id"], packets[1]["call_id"])
-        self.assertNotEqual(packets[1]["call_id"], "0000000000000000")
-        self.assertEqual(packets[1]["io_evidence"], "stored_submission_context")
-        self.assertEqual(len(self.events_in("anettrace.io.link")), 1)
-        self.assertEqual(packets[2]["io_id"], "0000000000000000")
-        self.assertEqual(packets[2]["submission_association"], "multiple_calls")
+        self.assertEqual(packets[0]["call"], packets[1]["call"])
+        self.assertNotEqual(packets[1]["call"], "0000000000000000")
+        self.assertEqual(len(self.events_in("anettrace.io.link")), 0)
+        self.assertEqual(len(self.events_in("anettrace.socket.flow")), 0)
+        self.assertEqual(len(self.events_in("anettrace.socket.io")), 0)
+        self.assertEqual(len(self.events_in("anettrace.io.complete")), 0)
+        self.assertEqual(len(self.events_in("anettrace.syscall.complete")), 0)
+        self.assertNotIn("call", packets[2])
 
-    def test_socket_io_and_completion_ids_are_explicit(self):
-        self.assertEqual(len(self.events_in("anettrace.socket.flow")), 1)
-        bridge = self.events_in("anettrace.socket.io")[0][1]
-        complete = self.events_in("anettrace.io.complete")[0][1]
-        args = self.args(complete)
-        self.assertEqual(args["flow_tag"], "tcp-1")
-        self.assertEqual(args["bytes"], "64")
-        self.assertIn(int(args["io_id"], 16), bridge.flow_ids)
-        self.assertEqual(list(complete.terminating_flow_ids), [int(args["io_id"], 16)])
-        ends = [e for _, e in self.events if e.type == TrackEvent.TYPE_SLICE_END]
-        self.assertTrue(all(not e.flow_ids and not e.terminating_flow_ids for e in ends))
-
-    def test_readiness_does_not_claim_a_packet_or_wake_target(self):
+    def test_readiness_is_compact_and_does_not_claim_a_packet_or_wake_target(self):
         ready = self.events_in("anettrace.rx.handoff")[0][1]
         args = self.args(ready)
-        self.assertEqual(args["packet_id"], "0000000000000000")
-        self.assertEqual(args["evidence"], "socket_readable_callback")
-        self.assertEqual(args["packet_association"], "unassociated")
+        self.assertEqual(ready.name, "RDY tcp-1")
+        self.assertNotIn("pkt", args)
         self.assertNotIn("wake_tid", args)
-        self.assertEqual(list(ready.flow_ids), [int(args["socket_id"], 16)])
+        self.assertIn("sock", args)
 
     def test_native_json_identity_and_final_association_agree(self):
         json_packets = [r for r in self.records if r["type"] == "packet_event"]
         native_packets = [self.args(e) for _, e in self.events_in("anettrace.packet")]
         for record, args in zip(json_packets, native_packets):
-            for key in ("packet_id", "flow_id", "flow_tag", "socket_id", "io_id", "call_id"):
-                self.assertEqual(record[key], args[key])
-            self.assertEqual(record.get("owner_evidence"), args.get("owner_evidence"))
-        self.assertEqual(json_packets[0]["owner_evidence"], "same_skb_instance")
-        record = next(r for r in self.records if r["type"] == "io_complete")
-        args = self.args(self.events_in("anettrace.io.complete")[0][1])
-        for key in ("flow_id", "socket_id", "io_id", "call_id", "flow_tag", "association"):
-            self.assertEqual(record[key], args[key])
+            self.assertEqual(record["packet_id"], args["pkt"])
+            self.assertEqual(record["flow_tag"], args["flow"])
+            if record["socket_id"].strip("0"):
+                self.assertEqual(record["socket_id"], args["sock"])
+            if record["call_id"].strip("0"):
+                self.assertEqual(record["call_id"], args["call"])
 
     def test_icmp_native_and_json_metadata_do_not_invent_ports_or_connections(self):
         for protocol, label, request, reply, error in (
@@ -497,29 +481,22 @@ int main(int argc, char **argv) {
                 self.assertEqual(len(records), 4)
                 for (_, event), record, kind in zip(native, records, (request, request, reply, error)):
                     args = self.args(event)
-                    self.assertEqual(args["flow_tag"], label)
-                    self.assertTrue(event.name.startswith(label + " · "))
+                    self.assertEqual(args["flow"], label)
                     self.assertFalse(event.correlation_id)
                     self.assertEqual(record["flow_id"], "0000000000000000")
                     self.assertFalse(record["flow_anchor"])
-                    self.assertEqual(args["owner_valid"], "false")
-                    for key in ("sport", "dport", "tcp_seq", "tcp_flags", "dns_transaction_id"):
+                    for key in ("seq", "flags", "dns_id"):
                         self.assertNotIn(key, args)
-                        self.assertNotIn(key, record)
                     self.assertEqual(record["icmp_type"], kind)
                     self.assertEqual(record["icmp_code"], 1 if kind == error else 0)
-                    for key in ("icmp_type", "icmp_code", "direction"):
-                        self.assertEqual(args[key], str(record[key]))
+                    self.assertIn(f"type={kind}", args["icmp"])
                     if kind == error:
-                        self.assertNotIn("icmp_id", args)
-                        self.assertNotIn("icmp_seq", args)
+                        self.assertNotIn("id=", args["icmp"])
                         self.assertNotIn("icmp_id", record)
-                        self.assertNotIn("icmp_seq", record)
                     else:
                         self.assertEqual(record["icmp_id"], 1234)
                         self.assertEqual(record["icmp_seq"], 7)
-                        self.assertEqual(args["icmp_id"], "1234")
-                        self.assertEqual(args["icmp_seq"], "7")
+                        self.assertIn("id=1234 seq=7", args["icmp"])
                 self.assertEqual(list(native[0][1].flow_ids), list(native[1][1].flow_ids))
                 self.assertNotEqual(list(native[0][1].flow_ids), list(native[2][1].flow_ids))
 

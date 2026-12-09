@@ -145,18 +145,19 @@ require_text 'native_event_correlation(&track_event, flow_id);' \
 require_text 'native_event_flow(&track_event, id, terminal);' \
 	src/perfetto_export.c
 require_text 'socket_flow_link' src/perfetto_export.c
-require_text 'anettrace.syscall.complete' src/perfetto_export.c
+require_text 'native_thread_net_track' src/perfetto_export.c
+require_text 'native_emit_interned_data' src/perfetto_export.c
 require_text 'FUNC_TYPE_RX_HANDOFF' src/analysis.c
 require_text 'native_event_flow(&event, flow->id, true);' \
 	src/perfetto_export.c
-require_text '"flow_anchor"' src/perfetto_export.c
+require_text '\"flow_anchor\"' src/perfetto_export.c
 require_text '"rx_read_start"' src/perfetto_export.c
 require_text '"rx_read_end"' src/perfetto_export.c
 require_text '"tx_write_start"' src/perfetto_export.c
 require_text '"tx_write_end"' src/perfetto_export.c
 require_text '"anettrace.rx.read"' src/perfetto_export.c
 require_text '"anettrace.flow"' src/perfetto_export.c
-require_text '"byte_scope", "application_payload"' src/perfetto_export.c
+require_text '\"byte_scope\":\"application_payload\"' src/perfetto_export.c
 require_text 'flow->owner_valid ? flow->owner_tgid : 0' \
 	src/perfetto_export.c
 require_text '"idle_timeout"' src/perfetto_export.c
@@ -172,12 +173,8 @@ require_text 'sock->proto_l3 != ETH_P_IP && sock->proto_l3 != ETH_P_IPV6' src/pe
 require_text 'if ((args->pid || args->uid_enabled) && (icmp || !current_matches)' \
 	src/progs/core.c
 require_text '\"skb_id\":' src/perfetto_export.c
-require_text 'native_annotation_uint(&track_event, "ip_id",' src/perfetto_export.c
-require_text 'native_annotation_uint(&track_event, "dns_transaction_id",' \
-	src/perfetto_export.c
-require_text 'native_annotation_string(&track_event, "ip_id_hex",' \
-	src/perfetto_export.c
-require_text 'native_annotation_string(&track_event, "dns_transaction_id_hex",' \
+require_text 'native_annotation_string(&track_event, "ip_id",' src/perfetto_export.c
+require_text 'native_annotation_string(&track_event, "dns_id",' \
 	src/perfetto_export.c
 require_text '",\"ip_id\":%u,\"ip_id_hex\":\"0x%04x\""' \
 	src/perfetto_export.c
@@ -198,7 +195,7 @@ require_text '--trace-detail requires --capture-trace or --perfetto-events' \
 require_text '--duration requires --capture-trace or --perfetto-events' \
 	src/anettrace.c
 require_text '.lname = "trace-profile"' src/anettrace.c
-require_text 'trace_args->trace_profile = "full"' src/anettrace.c
+require_text 'trace_args->trace_profile = "ui"' src/anettrace.c
 require_text '.lname = "perfetto-config"' src/anettrace.c
 require_text '--perfetto-config requires --capture-trace' src/anettrace.c
 require_text '--perfetto-config and --trace-profile are mutually exclusive' \
@@ -231,10 +228,9 @@ require_text 'trace_event_visible' src/perfetto_export.c
 require_text 'event->pkt.proto_l4 == IPPROTO_UDP' src/trace.c
 require_text 'event->pkt.proto_l4 == IPPROTO_TCP ||' src/trace.c
 require_text 'return trace_ctx.args.connect_diagnostics;' src/trace.c
-require_text 'static const char *const compact_events[]' src/trace.c
-require_text '"TCP SYN send"' src/trace.c
-require_text '"TCP packet receive"' src/trace.c
-require_text '"DNS query send"' src/trace.c
+require_text 'perfetto_tags_traces' src/trace.c
+require_text 'dev_hard_start_xmit' src/trace.c
+require_text '"APP-RX"' src/trace.c
 require_text 'args->trace_detail ? perfetto_detailed_traces' src/trace.c
 require_text 'udp_send_skb:0' src/trace.yaml
 require_text 'udp_v6_send_skb:0' src/trace.yaml
@@ -250,7 +246,7 @@ require_text 'packet_record = self.chain_record(record)' \
 	tools/anettrace_to_perfetto.py
 require_text 'self.process_track(*owner) if owner else 0' \
 	tools/anettrace_to_perfetto.py
-require_text '"byte_scope"' tools/anettrace_to_perfetto.py
+require_text 'def thread_net_track' tools/anettrace_to_perfetto.py
 require_text 'track_event.correlation_id = correlation_id' \
 	tools/anettrace_to_perfetto.py
 require_text 'track_event.flow_ids.append(linked_flow_id)' \

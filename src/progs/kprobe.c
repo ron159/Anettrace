@@ -156,6 +156,8 @@ static inline int handle_exit(struct pt_regs *ctx, int func)
 		perfetto_io_exit(func);
 	if (func == INDEX_skb_clone)
 		init_ctx_match((void *)event.val, func, false);
+	if (args->perfetto && func_is_silent(args, func))
+		return 0;
 
 	EVENT_OUTPUT(ctx, event);
 	return 0;

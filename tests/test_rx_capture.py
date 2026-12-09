@@ -243,14 +243,16 @@ printf("%u %llu %u", detail.io_multiple, detail.io_start_ts, detail.io_role);
         helpers = r'''
 typedef struct { const char *name; } trace_t;
 typedef struct { packet_t pkt; } event_t;
-static struct { struct { bool perfetto; } bpf_args;
+static struct { struct { bool perfetto, perfetto_skip_icmp; } bpf_args;
     struct { bool trace_detail, trace_tags, connect_diagnostics; } args; } trace_ctx = {
-    .bpf_args.perfetto = true};
+    .bpf_args={.perfetto=true, .perfetto_skip_icmp=true}};
 ''' + function(source, "trace_name_matches") + function(source, "trace_event_visible")
         result = self.run_source(helpers, r'''
 event_t event = {.pkt.proto_l4 = IPPROTO_TCP};
+/* Compact hides intermediate queue attempts, keeps handoff + app copy + driver TX. */
 const char *names[] = {"tcp_queue_rcv", "udp_queue_rcv_skb",
-    "__udp_enqueue_schedule_skb", "sock_def_readable", "ip_rcv"};
+    "__udp_enqueue_schedule_skb", "sock_def_readable", "ip_rcv",
+    "skb_copy_datagram_iter", "dev_hard_start_xmit"};
 for (unsigned i = 0; i < sizeof(names)/sizeof(names[0]); i++) {
     trace_t trace = {.name = names[i]};
     printf("%d ", trace_event_visible(&trace, &event));
@@ -258,26 +260,33 @@ for (unsigned i = 0; i < sizeof(names)/sizeof(names[0]); i++) {
 trace_ctx.args.trace_detail = true;
 trace_t ip = {.name = "ip_rcv"};
 printf("%d", trace_event_visible(&ip, &event));
+/* Tags (L1) keeps dev_hard_start_xmit, tcp_v4_rcv, skb_copy_datagram_iter; hides sk_alloc/tcp_sendmsg/ip_output/queue/kfree_skb. */
 trace_ctx.args.trace_detail=false; trace_ctx.args.trace_tags=true;
-const char *tags[] = {"sk_alloc", "tcp_sendmsg", "ip_output", "tcp_v4_rcv", "tcp_queue_rcv", "skb_copy_datagram_iter", "kfree_skb"};
+const char *tags[] = {"sk_alloc", "tcp_sendmsg", "ip_output", "dev_hard_start_xmit",
+    "tcp_v4_rcv", "tcp_queue_rcv", "skb_copy_datagram_iter", "kfree_skb"};
 for (unsigned i=0;i<sizeof(tags)/sizeof(tags[0]);i++) {
     trace_t trace={.name=tags[i]}; printf(" %d",trace_event_visible(&trace,&event));
 }
 ''')
-        self.assertEqual(result, ["1", "1", "1", "1", "0", "1", "1", "1", "1", "1", "0", "0", "0"])
+        self.assertEqual(result, ["0", "0", "0", "1", "0", "1", "1", "1",
+                                  "0", "0", "0", "1", "1", "0", "1", "0"])
 
     def test_explicit_protocol_selection_keeps_rx_identity_dependencies(self):
         source = function((ROOT / "src/trace.c").read_text(), "trace_enable_perfetto_output")
         names = sorted(set(re.findall(r"&trace_([A-Za-z0-9_]+)", source)))
         helpers = r'''
-typedef struct { bool enabled; } trace_t;
+#define TRACE_EXPLICIT (1U << 8)
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+typedef struct { bool enabled; unsigned index, status; } trace_t;
 static bool trace_is_enable(trace_t *trace) { return trace->enabled; }
 static void trace_set_enable(trace_t *trace) { trace->enabled = true; }
+static void trace_set_silent(int index) { (void)index; }
 static void trace_set_invalid_reason(trace_t *trace, const char *reason) {
     (void)reason; trace->enabled=false;
 }
-static struct { struct { bool perfetto, wakeup_chain; } bpf_args;
-    struct { bool connect_diagnostics; } args; } trace_ctx = {.bpf_args.perfetto=true};
+static struct { struct { bool perfetto, perfetto_skip_icmp, wakeup_chain, rx_context; } bpf_args;
+    struct { bool connect_diagnostics, trace_tags, trace_detail; } args; } trace_ctx = {
+    .bpf_args={.perfetto=true, .perfetto_skip_icmp=true}};
 ''' + "\n".join("static trace_t trace_" + name + ";" for name in names) + "\n" + source
         self.assertIn("tcp_rcv_established", names)
         self.assertIn("sock_def_readable", names)

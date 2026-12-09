@@ -6,6 +6,12 @@
 #include "skb_shared.h"
 #include "kprobe_trace.h"
 
+enum perfetto_mode {
+	PERFETTO_MODE_COMPACT = 0,
+	PERFETTO_MODE_TAGS = 1,
+	PERFETTO_MODE_DETAIL = 2,
+};
+
 enum network_syscall_kind {
 	NETWORK_SYS_SENDTO, NETWORK_SYS_RECVFROM,
 	NETWORK_SYS_SENDMSG, NETWORK_SYS_RECVMSG,
@@ -36,6 +42,8 @@ typedef struct {
 	bool match_mode;
 	bool latency_free;
 	bool perfetto;
+	bool perfetto_skip_icmp;
+	u8   perfetto_mode;
 	bool connect_diagnostics;
 	bool wakeup_chain;
 	bool rx_context;
@@ -51,6 +59,7 @@ typedef struct {
 	int  __rate_limit;
 	u64  __last_update;
 	u8   trace_status[TRACE_MAX];
+	u8   trace_silent[(TRACE_MAX + 7) / 8];
 	u64  event_count;
 } bpf_args_t;
 

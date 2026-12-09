@@ -11,7 +11,7 @@ def main():
     binary = str(parser.parse_args().binary.resolve())
     result = subprocess.run([binary, "--help"], capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
-    for option in ("--tid", "--pid", "--wakeup-chain", "--rx-context", "--trace-tags"):
+    for option in ("--tid", "--pid", "--wakeup-chain", "--rx-context", "--trace-tags", "--socket-overview"):
         assert option in result.stdout, option
     cases = [
         (["--tid", "12", "--pid", "12"], "--pid and --tid are aliases"),
@@ -33,7 +33,7 @@ def main():
         (["--rx-context", "--perfetto-events", "/tmp/unused.jsonl", "--uid", "10000", "--tid", "0"],
          "--rx-context requires --uid without --tid/--pid"),
         (["--capture-trace", "--rx-context", "--uid", "10000", "--trace-profile", "invalid"],
-         "--trace-profile must be full or sched"),
+         "--trace-profile must be ui, sched, or full"),
         (["--capture-trace", "--system-trace-only", "--rx-context"],
          "--system-trace-only cannot be combined with --rx-context"),
         (["--capture-trace", "--system-trace-only", "--wakeup-chain"],
@@ -42,7 +42,9 @@ def main():
          "--system-trace-only cannot be combined with --tid"),
         # An accepted alias reaches the next independent argument validation.
         (["--capture-trace", "--tid", "12", "--trace-profile", "invalid"],
-         "--trace-profile must be full or sched"),
+         "--trace-profile must be ui, sched, or full"),
+        (["--perfetto-events", "/tmp/unused.jsonl", "--trace-tags", "--socket-overview"],
+         "--trace-tags cannot be combined with --socket-overview"),
     ]
     for options, expected in cases:
         result = subprocess.run([binary, *options], capture_output=True, text=True, timeout=10)
