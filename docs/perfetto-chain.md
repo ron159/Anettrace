@@ -52,7 +52,9 @@ python3 tools/anettrace_to_perfetto.py events.jsonl network-tags.pftrace --trace
 | NAPI/GRO、CPU backlog、IP、路由、netfilter、qdisc 等中间阶段 | 隐藏，保留必要关联采集 | 展开可用探针 |
 | `socket_id / flow_id / packet_id / io_id / call_id` | 保留 | 保留 |
 
-`--trace-profile full/sched` 只决定系统 Perfetto 数据源，不决定网络显示模式。
+`--trace-profile oplus/ui/sched/full`（主机脚本对应 `--profile`）只决定系统 Perfetto 数据源，不决定网络显示模式。
+默认值为 `oplus`：在 `ui`（调度、Binder、UI 渲染、`FrameTimeline`）基础上补充 `ftrace_print` 与 `ftrace/print`，并在抓取前自动开启 `/proc/oplus_scheduler/sched_assist/debug_enabled`（抓取结束或异常中止时恢复原值），用于采集 OPPO/ColorOS `sched_assist` UX 状态（如进程 `9999` 下的 `Cpu*_ux_state`、`Cpu*_sched_info`、`Cpu*_locking_state`、`Ux_*`）。
+在非 OPPO 设备、Linux 宿主机或无写权限的非 root `--system-trace-only` 场景下，该节点不可访问时会自动告警/提示并优雅降级继续抓取，不会中断任务。
 使用自定义 `--perfetto-config` 时，需要自行包含 `sched/sched_switch`、
 `sched/sched_waking` 和进程信息数据源，才能同时分析调度。
 `--system-trace-only` 不采集本文的 Anettrace 网络事件。

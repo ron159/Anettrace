@@ -33,10 +33,19 @@ from typing import Any, Iterable, Sequence
 ROOT = Path(__file__).resolve().parents[1]
 EVENT_SCHEMA = "anettrace.perfetto.v1"
 MANIFEST_SCHEMA = "anettrace.capture.v1"
-DEFAULT_DURATIONS = {"ui": 15, "sched": 10, "light": 10, "full": 20, "long": 600, "none": 10}
+DEFAULT_DURATIONS = {
+    "oplus": 15,
+    "ui": 15,
+    "sched": 10,
+    "light": 10,
+    "full": 20,
+    "long": 600,
+    "none": 10,
+}
 REMOTE_ROOT = "/data/local/tmp"
 PERFETTO_CONFIG_ROOT = "/data/misc/perfetto-configs"
 PERFETTO_TRACE_ROOT = "/data/misc/perfetto-traces"
+OPLUS_SCHED_ASSIST_DEBUG_PATH = "/proc/oplus_scheduler/sched_assist/debug_enabled"
 ANETTRACE_READY_MARKER = "begin trace..."
 ANETTRACE_STARTUP_TIMEOUT_S = 30.0
 
@@ -53,6 +62,8 @@ UI_ATRACE_CATEGORIES = (
     "view",
     "wm",
 )
+
+OPLUS_ATRACE_CATEGORIES = UI_ATRACE_CATEGORIES + ("ftrace_print",)
 
 ATRACE_CATEGORIES = (
     "aidl",
@@ -87,6 +98,7 @@ ATRACE_CATEGORIES = (
     "view",
     "webview",
     "wm",
+    "ftrace_print",
 )
 
 SCHED_EVENTS = (
@@ -102,11 +114,14 @@ SCHED_EVENTS = (
     "power/suspend_resume",
 )
 
+OPLUS_EVENTS = SCHED_EVENTS + ("ftrace/print",)
+
 FULL_EVENTS = SCHED_EVENTS + (
     "power/cpu_frequency",
     "power/cpu_frequency_limits",
     "power/cpu_idle",
     "power/gpu_frequency",
+    "ftrace/print",
 )
 
 
@@ -162,12 +177,19 @@ def bound_perfetto_config(source: str, duration_s: int) -> str:
 
 def render_perfetto_config(profile: str, duration_s: int) -> str:
     """Build a textproto config for one supported system-trace profile."""
-    if profile not in {"ui", "sched", "light", "full", "long"}:
+    if profile not in {"oplus", "ui", "sched", "light", "full", "long"}:
         raise ValueError(f"profile has no Perfetto config: {profile}")
 
-    if profile == "ui":
+    if profile in {"oplus", "ui"}:
+        # Match C oplus_perfetto_config / ui_perfetto_config buffer sizing.
+        main_buffer_kb = 98304 if profile == "oplus" else 65536
+        ftrace_buffer_kb = 24576 if profile == "oplus" else 16384
+        categories = (
+            OPLUS_ATRACE_CATEGORIES if profile == "oplus" else UI_ATRACE_CATEGORIES
+        )
+        events = OPLUS_EVENTS if profile == "oplus" else SCHED_EVENTS
         return f"""buffers: {{
-  size_kb: 65536
+  size_kb: {main_buffer_kb}
   fill_policy: RING_BUFFER
 }}
 buffers: {{ size_kb: 2048 fill_policy: RING_BUFFER }}
@@ -187,11 +209,11 @@ data_sources: {{
     name: "linux.ftrace"
     target_buffer: 0
     ftrace_config {{
-{_field_lines("atrace_categories", UI_ATRACE_CATEGORIES, 6)}
+{_field_lines("atrace_categories", categories, 6)}
       atrace_apps: "*"
-{_field_lines("ftrace_events", SCHED_EVENTS, 6)}
+{_field_lines("ftrace_events", events, 6)}
       compact_sched {{ enabled: true }}
-      buffer_size_kb: 16384
+      buffer_size_kb: {ftrace_buffer_kb}
       drain_period_ms: 500
     }}
   }}
@@ -821,9 +843,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
     parser.add_argument(
         "--profile",
-        choices=("ui", "sched", "light", "full", "long", "none"),
-        default="ui",
-        help="system Perfetto data sources (default: ui = sched + UI + binder); independent of network --trace-detail",
+        choices=("oplus", "ui", "sched", "light", "full", "long", "none"),
+        default="oplus",
+        help=(
+            "system Perfetto data sources "
+            "(default: oplus = ui + ftrace_print + sched_assist UX state); "
+            "independent of network --trace-detail"
+        ),
     )
     parser.add_argument("--duration", type=int, help="capture seconds; profile default when omitted")
     parser.add_argument("--out", type=Path, help="new or empty output directory")
@@ -919,6 +945,76 @@ def device_value(adb: Adb, script: str) -> str:
     return result.stdout.strip().replace("\r", "") if result.returncode == 0 else ""
 
 
+def enable_oplus_sched_assist(adb: Any, warnings: list[str]) -> str | None:
+    """Enable OPPO/ColorOS sched_assist debug_enabled if present; return original value if modified."""
+    node = shlex.quote(OPLUS_SCHED_ASSIST_DEBUG_PATH)
+    probe = adb.shell(
+        f"if [ ! -e {node} ]; then echo __MISSING__; "
+        f"elif [ ! -r {node} ] || [ ! -w {node} ]; then echo __NOPERM__; "
+        f"else cat {node}; fi",
+        check=False,
+    )
+    if probe.returncode != 0:
+        warning = (
+            f"failed to inspect {OPLUS_SCHED_ASSIST_DEBUG_PATH}; "
+            "capturing without sched_assist UX state"
+        )
+        warnings.append(warning)
+        print(f"warning: {warning}", file=sys.stderr)
+        return None
+    original = probe.stdout.strip().replace("\r", "")
+    if original == "__MISSING__":
+        warning = (
+            f"{OPLUS_SCHED_ASSIST_DEBUG_PATH} not found; "
+            "capturing without sched_assist UX state"
+        )
+        warnings.append(warning)
+        print(f"warning: {warning}", file=sys.stderr)
+        return None
+    if original == "__NOPERM__":
+        warning = (
+            f"no permission to access {OPLUS_SCHED_ASSIST_DEBUG_PATH}; "
+            "capturing without sched_assist UX state"
+        )
+        warnings.append(warning)
+        print(f"warning: {warning}", file=sys.stderr)
+        return None
+    if not original:
+        warning = (
+            f"empty value from {OPLUS_SCHED_ASSIST_DEBUG_PATH}; "
+            "capturing without sched_assist UX state"
+        )
+        warnings.append(warning)
+        print(f"warning: {warning}", file=sys.stderr)
+        return None
+    if original == "1":
+        return None
+    write_result = adb.shell(f"echo 1 > {node}", check=False)
+    if write_result.returncode != 0:
+        warning = (
+            f"failed to enable {OPLUS_SCHED_ASSIST_DEBUG_PATH}; "
+            "capturing without sched_assist UX state"
+        )
+        warnings.append(warning)
+        print(f"warning: {warning}", file=sys.stderr)
+        return None
+    return original
+
+
+def restore_oplus_sched_assist(adb: Any, original: str, warnings: list[str]) -> None:
+    node = shlex.quote(OPLUS_SCHED_ASSIST_DEBUG_PATH)
+    try:
+        result = adb.shell(f"echo {shlex.quote(original)} > {node}", check=False)
+        if result.returncode != 0:
+            warning = f"failed to restore {OPLUS_SCHED_ASSIST_DEBUG_PATH} to {original}"
+            warnings.append(warning)
+            print(f"warning: {warning}", file=sys.stderr)
+    except CaptureError as exc:
+        warning = f"failed to restore {OPLUS_SCHED_ASSIST_DEBUG_PATH}: {exc}"
+        warnings.append(warning)
+        print(f"warning: {warning}", file=sys.stderr)
+
+
 def resolve_package(adb: Any, package: str, include_package: bool) -> tuple[int, list[str], int]:
     """Resolve one exact package and verify the scope of its shared UID."""
     if not re.fullmatch(r"[A-Za-z0-9._:]+", package):
@@ -1008,6 +1104,7 @@ def capture(args: argparse.Namespace) -> Path:
     adb = Adb(args.adb, args.device, args.root_command)
     anettrace_process: RemoteProcess | None = None
     companion_processes: list[RemoteProcess] = []
+    oplus_debug_original: str | None = None
     interrupted = False
     target_uid = args.uid
 
@@ -1154,6 +1251,8 @@ def capture(args: argparse.Namespace) -> Path:
         manifest["readiness"]["anettrace"] = "ready"
 
         if args.profile != "none":
+            if args.profile == "oplus" and not args.perfetto_config:
+                oplus_debug_original = enable_oplus_sched_assist(adb, warnings)
             commands["perfetto"] = [
                 "perfetto",
                 *(["--notify-fd", "3"] if notify_ready else []),
@@ -1291,6 +1390,10 @@ def capture(args: argparse.Namespace) -> Path:
         if external_process:
             stop_external(external_process)
 
+        if oplus_debug_original is not None:
+            restore_oplus_sched_assist(adb, oplus_debug_original, warnings)
+            oplus_debug_original = None
+
         pull_specs = [
             (remote_events, output_dir / "anettrace-events.jsonl", True),
             (f"{remote_dir}/anettrace.log", output_dir / "anettrace.log", False),
@@ -1376,6 +1479,10 @@ def capture(args: argparse.Namespace) -> Path:
             )
         if external_process:
             stop_external(external_process)
+
+        if oplus_debug_original is not None:
+            restore_oplus_sched_assist(adb, oplus_debug_original, warnings)
+            oplus_debug_original = None
 
         for process in remote_processes:
             local_log = output_dir / f"{process.name}.log"

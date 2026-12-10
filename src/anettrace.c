@@ -29,7 +29,7 @@ arg_config_t config = {
 		"    still constrain probe selection; this is not a full kernel call tree.\n"
 		"  --force works with any network mode; supplied filters stay active.\n"
 		"  --socket-overview enables per-socket TX/RX mirror tracks (off by default).\n"
-		"  --trace-profile selects system data sources: ui (default), sched, or full.\n"
+		"  --trace-profile selects system data sources: oplus (default), ui, sched, or full.\n"
 		"\nExamples (network capture requires root; replace UID with the app UID):\n"
 		"  anettrace --capture-trace --uid 10187 --duration 10 --output compact.pftrace\n"
 		"  anettrace --capture-trace --uid 10187 --trace-detail --duration 10 --output detailed.pftrace\n"
@@ -333,7 +333,7 @@ static void do_parse_args(int argc, char *argv[])
 		{
 			.lname = "trace-profile", .dest = &trace_args->trace_profile,
 			.type = OPTION_STRING,
-			.desc = "system data sources: ui (default), sched, or full;\n"
+			.desc = "system data sources: oplus (default), ui, sched, or full;\n"
 				"                     independent of network --trace-detail",
 		},
 		{
@@ -673,17 +673,18 @@ static void do_parse_args(int argc, char *argv[])
 		goto err;
 	}
 	if (trace_args->capture_trace && trace_args->trace_profile &&
+	    strcmp(trace_args->trace_profile, "oplus") &&
 	    strcmp(trace_args->trace_profile, "ui") &&
 	    strcmp(trace_args->trace_profile, "full") &&
 	    strcmp(trace_args->trace_profile, "sched")) {
-		pr_err("--trace-profile must be ui, sched, or full\n");
+		pr_err("--trace-profile must be oplus, ui, sched, or full\n");
 		goto err;
 	}
 	if (trace_args->capture_trace && !trace_args->duration)
 		trace_args->duration = 10;
 	if (trace_args->capture_trace && !trace_args->trace_profile &&
 	    !trace_args->perfetto_config)
-		trace_args->trace_profile = "ui";
+		trace_args->trace_profile = "oplus";
 	if (trace_args->connect_diagnostics) {
 		bpf_args->connect_diagnostics = true;
 		bpf_args->connect_syscall_nr = SYS_connect;

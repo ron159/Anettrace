@@ -195,7 +195,11 @@ require_text '--trace-detail requires --capture-trace or --perfetto-events' \
 require_text '--duration requires --capture-trace or --perfetto-events' \
 	src/anettrace.c
 require_text '.lname = "trace-profile"' src/anettrace.c
-require_text 'trace_args->trace_profile = "ui"' src/anettrace.c
+require_text 'trace_args->trace_profile = "oplus"' src/anettrace.c
+require_text 'oplus_perfetto_config' src/trace_capture.c
+require_text '/proc/oplus_scheduler/sched_assist/debug_enabled' src/trace_capture.c
+require_text '/proc/oplus_scheduler/sched_assist/debug_enabled' \
+	tools/capture_android_trace.py
 require_text '.lname = "perfetto-config"' src/anettrace.c
 require_text '--perfetto-config requires --capture-trace' src/anettrace.c
 require_text '--perfetto-config and --trace-profile are mutually exclusive' \
