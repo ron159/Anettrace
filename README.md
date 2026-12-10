@@ -18,7 +18,7 @@
 ### Android arm64
 
 ```sh
-version=0.9.0
+version=0.9.1
 curl -fLO "https://github.com/ron159/Anettrace/releases/download/v${version}/anettrace-${version}-android-arm64-dual"
 curl -fLO "https://github.com/ron159/Anettrace/releases/download/v${version}/SHA256SUMS"
 grep " anettrace-${version}-android-arm64-dual$" SHA256SUMS | shasum -a 256 -c -
@@ -90,7 +90,7 @@ adb shell /data/local/tmp/anettrace --capture-trace --system-trace-only \
 
 - 网络追踪需要 root、BPF 加载/挂载权限及目标内核支持；默认 CO-RE 构建需要 `/sys/kernel/btf/vmlinux`。用 `anettrace -t '?'` 查看可用追踪点。
 - `--tid`（兼容旧 `--pid`）按精确线程过滤；主机采集工具的 `--package` 可解析应用 UID。
-- 默认网络展示为精简模式；`--trace-tags` 为极简模式，`--trace-detail` 展开可用探针。`--trace-profile` 选择系统数据源，`--detail` 增加字段。
+- 默认网络展示为精简模式；`--trace-tags` 为极简模式，`--trace-detail` 展开可用探针。`--trace-profile`（主机脚本 `--profile`）选择系统数据源，默认为 `oplus`（基于 `ui` 增加 `ftrace_print`/`ftrace/print`，并自动开关 OPPO/ColorOS `/proc/oplus_scheduler/sched_assist/debug_enabled` 以采集进程 `9999` UX 状态；节点不存在或无权限时优雅降级继续抓取），亦支持 `ui`、`sched`、`full`；`--detail` 增加字段。
 - 离线报告需要含 Anettrace 网络事件的轨迹；首次运行可能下载 Trace Processor，离线时指定 `--trace-processor`。交互筛选与 Perfetto 定位需本地服务；按 Ctrl+C 停止。
 - 流量按成功收发返回量统计，调用耗时含阻塞与调度等待；两者分别区别于线上字节数和网络 RTT。轨迹与报告包含地址、端口及线程等诊断信息。
 

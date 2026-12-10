@@ -81,7 +81,7 @@ jobs:
             > /tmp/trace-profile-invalid.txt 2>&1; then
             exit 1
           fi
-          grep -q -- '--trace-profile must be ui, sched, or full' \
+          grep -q -- '--trace-profile must be oplus, ui, sched, or full' \
             /tmp/trace-profile-invalid.txt
           if ./src/anettrace --perfetto-config /tmp/perfetto.pbtxt \
             > /tmp/perfetto-config-invalid.txt 2>&1; then
@@ -117,7 +117,7 @@ jobs:
             --trace-profile invalid > /tmp/traffic-trace-combined.txt 2>&1; then
             exit 1
           fi
-          grep -q -- '--trace-profile must be ui, sched, or full' \
+          grep -q -- '--trace-profile must be oplus, ui, sched, or full' \
             /tmp/traffic-trace-combined.txt
           if grep -q -- '--traffic is standalone' /tmp/traffic-trace-combined.txt; then
             exit 1

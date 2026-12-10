@@ -33,6 +33,9 @@
 #ifndef PERFETTO_TRACE_DIR
 #define PERFETTO_TRACE_DIR "/data/misc/perfetto-traces"
 #endif
+#ifndef OPLUS_SCHED_ASSIST_DEBUG_PATH
+#define OPLUS_SCHED_ASSIST_DEBUG_PATH "/proc/oplus_scheduler/sched_assist/debug_enabled"
+#endif
 
 struct capture_state {
 	pid_t perfetto_pid;
@@ -52,6 +55,8 @@ struct capture_state {
 	int child_status;
 	bool config_created;
 	bool system_created;
+	bool oplus_debug_modified;
+	char oplus_debug_orig[64];
 };
 
 static struct capture_state capture;
@@ -107,6 +112,55 @@ static const char ui_perfetto_config[] =
 	"ftrace_events: \"power/suspend_resume\"\n"
 	"%s"
 	"buffer_size_kb: 16384\n"
+	"drain_period_ms: 500\n"
+	"} } }\n"
+	"data_sources: { config { name: "
+	"\"android.surfaceflinger.frametimeline\" target_buffer: 2 } }\n"
+	"%s"
+	"%s"
+	"incremental_state_config { clear_period_ms: 5000 }\n";
+
+/*
+ * Based on ui_perfetto_config, adding ftrace_print and ftrace/print to capture
+ * OPPO/ColorOS sched_assist UX state (process 9999). Main buffer is raised from
+ * 64 MiB to 96 MiB and ftrace kernel buffer to 24 MiB to absorb extra ftrace/print
+ * volume while staying well below the 200 MiB full profile.
+ */
+static const char oplus_perfetto_config[] =
+	"buffers: { size_kb: 98304 fill_policy: RING_BUFFER }\n"
+	"buffers: { size_kb: 2048 fill_policy: RING_BUFFER }\n"
+	"buffers: { size_kb: 4096 fill_policy: RING_BUFFER }\n"
+	"data_sources: { config { name: \"linux.process_stats\" "
+	"target_buffer: 1 process_stats_config { "
+	"scan_all_processes_on_start: true proc_stats_poll_ms: 5000 } } }\n"
+	"data_sources: { config { name: \"linux.ftrace\" target_buffer: 0 "
+	"ftrace_config {\n"
+	"atrace_categories: \"aidl\"\n"
+	"atrace_categories: \"am\"\n"
+	"atrace_categories: \"binder_driver\"\n"
+	"atrace_categories: \"binder_lock\"\n"
+	"atrace_categories: \"gfx\"\n"
+	"atrace_categories: \"input\"\n"
+	"atrace_categories: \"network\"\n"
+	"atrace_categories: \"sched\"\n"
+	"atrace_categories: \"sync\"\n"
+	"atrace_categories: \"view\"\n"
+	"atrace_categories: \"wm\"\n"
+	"atrace_categories: \"ftrace_print\"\n"
+	"atrace_apps: \"*\"\n"
+	"ftrace_events: \"sched/sched_switch\"\n"
+	"ftrace_events: \"sched/sched_wakeup\"\n"
+	"ftrace_events: \"sched/sched_wakeup_new\"\n"
+	"ftrace_events: \"sched/sched_waking\"\n"
+	"ftrace_events: \"sched/sched_process_exec\"\n"
+	"ftrace_events: \"sched/sched_process_exit\"\n"
+	"ftrace_events: \"sched/sched_process_free\"\n"
+	"ftrace_events: \"task/task_newtask\"\n"
+	"ftrace_events: \"task/task_rename\"\n"
+	"ftrace_events: \"power/suspend_resume\"\n"
+	"ftrace_events: \"ftrace/print\"\n"
+	"%s"
+	"buffer_size_kb: 24576\n"
 	"drain_period_ms: 500\n"
 	"} } }\n"
 	"data_sources: { config { name: "
@@ -321,6 +375,106 @@ static int write_all(int fd, const void *data, size_t size)
 	return 0;
 }
 
+static const char *oplus_sched_assist_debug_path(void)
+{
+#ifdef ANETTRACE_TEST_OPLUS_DEBUG_ENV
+	const char *override = getenv("ANETTRACE_OPLUS_DEBUG_PATH");
+
+	if (override && override[0])
+		return override;
+#endif
+	return OPLUS_SCHED_ASSIST_DEBUG_PATH;
+}
+
+static void oplus_sched_assist_enable(void)
+{
+	const char *path = oplus_sched_assist_debug_path();
+	char buf[sizeof(capture.oplus_debug_orig)];
+	ssize_t count;
+	size_t len;
+	int fd, err = 0;
+
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		if (errno == ENOENT)
+			pr_info("oplus sched_assist debug node not found (%s); continuing without sched_assist UX state\n",
+				path);
+		else
+			pr_warn("cannot open %s (%s); continuing without sched_assist UX state\n",
+				path, strerror(errno));
+		return;
+	}
+	do {
+		count = read(fd, buf, sizeof(buf) - 1);
+	} while (count < 0 && errno == EINTR);
+	if (count < 0)
+		err = -errno;
+	close(fd);
+	if (err) {
+		pr_warn("cannot read %s (%s); continuing without sched_assist UX state\n",
+			path, strerror(-err));
+		return;
+	}
+	len = (size_t)count;
+	while (len && (buf[len - 1] == '\n' || buf[len - 1] == '\r' ||
+		       buf[len - 1] == ' ' || buf[len - 1] == '\t'))
+		len--;
+	buf[len] = '\0';
+	if (!len) {
+		pr_warn("unexpected empty value in %s; continuing without sched_assist UX state\n",
+			path);
+		return;
+	}
+	if (!strcmp(buf, "1"))
+		return;
+
+	fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);
+	if (fd < 0) {
+		pr_warn("cannot write %s (%s); continuing without sched_assist UX state\n",
+			path, strerror(errno));
+		return;
+	}
+	err = write_all(fd, "1\n", 2);
+	if (close(fd) && !err)
+		err = -errno;
+	if (err) {
+		pr_warn("failed to enable %s (%s); continuing without sched_assist UX state\n",
+			path, strerror(-err));
+		return;
+	}
+	memcpy(capture.oplus_debug_orig, buf, len + 1);
+	capture.oplus_debug_modified = true;
+	pr_info("enabled %s (original value: %s)\n", path, capture.oplus_debug_orig);
+}
+
+static void oplus_sched_assist_restore(void)
+{
+	const char *path;
+	char value[sizeof(capture.oplus_debug_orig) + 2];
+	int fd, len, err = 0;
+
+	if (!capture.oplus_debug_modified)
+		return;
+	capture.oplus_debug_modified = false;
+	path = oplus_sched_assist_debug_path();
+	len = snprintf(value, sizeof(value), "%s\n", capture.oplus_debug_orig);
+	capture.oplus_debug_orig[0] = '\0';
+	if (len <= 0 || len >= (int)sizeof(value)) {
+		pr_warn("failed to format original value for %s\n", path);
+		return;
+	}
+	fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);
+	if (fd < 0) {
+		pr_warn("failed to restore %s: %s\n", path, strerror(errno));
+		return;
+	}
+	err = write_all(fd, value, (size_t)len);
+	if (close(fd) && !err)
+		err = -errno;
+	if (err)
+		pr_warn("failed to restore %s: %s\n", path, strerror(-err));
+}
+
 static int write_config(__u32 duration_s, const char *profile,
 			const char *custom_config, bool ring_buffer)
 {
@@ -346,6 +500,7 @@ static int write_config(__u32 duration_s, const char *profile,
 	}
 
 	template = !strcmp(profile, "full") ? full_perfetto_config :
+		   !strcmp(profile, "oplus") ? oplus_perfetto_config :
 		   !strcmp(profile, "ui") ? ui_perfetto_config :
 		   sched_perfetto_config;
 	if (!ring_buffer)
@@ -777,8 +932,9 @@ int trace_capture_start(const char *output, __u32 duration_s,
 		return -EINVAL;
 	if (duration_s > UINT_MAX - allowance_s)
 		return -EOVERFLOW;
-	if (!perfetto_config && strcmp(profile, "ui") &&
-	    strcmp(profile, "full") && strcmp(profile, "sched"))
+	if (!perfetto_config && strcmp(profile, "oplus") &&
+	    strcmp(profile, "ui") && strcmp(profile, "full") &&
+	    strcmp(profile, "sched"))
 		return -EINVAL;
 	err = resolve_output(output);
 	if (err)
@@ -829,6 +985,8 @@ int trace_capture_start(const char *output, __u32 duration_s,
 		capture.system_created = true;
 	}
 #endif
+	if (!perfetto_config && !strcmp(profile, "oplus"))
+		oplus_sched_assist_enable();
 launch:
 	if (*stop) {
 		err = -EINTR;
@@ -1144,6 +1302,7 @@ int trace_capture_finish(void)
 		capture.output);
 
 out:
+	oplus_sched_assist_restore();
 	cleanup_temporary(err != 0);
 	return err;
 }
@@ -1156,5 +1315,6 @@ void trace_capture_abort(void)
 		stop_perfetto(&status);
 		capture.started = false;
 	}
+	oplus_sched_assist_restore();
 	cleanup_temporary(true);
 }

@@ -39,6 +39,25 @@ duration_ms: 90000
             with self.subTest(invalid=invalid), self.assertRaises(MODULE.CaptureError):
                 MODULE.bound_perfetto_config(invalid, 66)
 
+    def test_oplus_profile_extends_ui_with_ftrace_print(self) -> None:
+        config = MODULE.render_perfetto_config("oplus", 15)
+        self.assertIn("size_kb: 98304", config)
+        self.assertIn("buffer_size_kb: 24576", config)
+        self.assertIn('atrace_categories: "binder_driver"', config)
+        self.assertIn('atrace_categories: "gfx"', config)
+        self.assertIn('atrace_categories: "view"', config)
+        self.assertIn('atrace_categories: "ftrace_print"', config)
+        self.assertIn('ftrace_events: "sched/sched_switch"', config)
+        self.assertIn('ftrace_events: "ftrace/print"', config)
+        self.assertIn('name: "android.surfaceflinger.frametimeline"', config)
+        self.assertIn("duration_ms: 15000", config)
+
+        ui_config = MODULE.render_perfetto_config("ui", 15)
+        self.assertIn("size_kb: 65536", ui_config)
+        self.assertIn("buffer_size_kb: 16384", ui_config)
+        self.assertNotIn('atrace_categories: "ftrace_print"', ui_config)
+        self.assertNotIn('ftrace_events: "ftrace/print"', ui_config)
+
     def test_sched_profile_is_small_and_has_suspend_events(self) -> None:
         config = MODULE.render_perfetto_config("sched", 7)
         self.assertIn("size_kb: 32768", config)
@@ -50,6 +69,8 @@ duration_ms: 90000
     def test_full_profile_keeps_perfallinone_system_sources(self) -> None:
         config = MODULE.render_perfetto_config("full", 20)
         self.assertIn('atrace_categories: "network"', config)
+        self.assertIn('atrace_categories: "ftrace_print"', config)
+        self.assertIn('ftrace_events: "ftrace/print"', config)
         self.assertIn('name: "android.gpu.memory"', config)
         self.assertIn('name: "linux.sys_stats"', config)
         self.assertIn('name: "android.surfaceflinger.frametimeline"', config)
@@ -91,8 +112,13 @@ class CliContractTest(unittest.TestCase):
         self.assertEqual(commands[4][0:2], ["adb", "pull"])
 
     def test_profile_duration_defaults(self) -> None:
+        default_capture = MODULE.parse_args(["--uid", "10000"])
+        ui_capture = MODULE.parse_args(["--uid", "10000", "--profile", "ui"])
         full = MODULE.parse_args(["--uid", "10000", "--profile", "full"])
         long_capture = MODULE.parse_args(["--uid", "10000", "--profile", "long"])
+        self.assertEqual(default_capture.profile, "oplus")
+        self.assertEqual(default_capture.duration, 15)
+        self.assertEqual(ui_capture.duration, 15)
         self.assertEqual(full.duration, 20)
         self.assertEqual(long_capture.duration, 600)
 
@@ -696,6 +722,197 @@ class SuccessfulCaptureTest(unittest.TestCase):
             self.assertNotIn("--notify-fd", legacy["commands"]["perfetto"])
             self.assertTrue(any("without data-source readiness" in item for item in legacy["warnings"]))
             self.assertTrue(legacy["cleanup"]["verified"])
+
+
+class OplusSchedAssistTest(unittest.TestCase):
+    def test_enable_and_restore_when_node_is_zero(self) -> None:
+        adb = mock.Mock()
+        adb.shell.side_effect = [
+            MODULE.subprocess.CompletedProcess([], 0, "0\n", ""),
+            MODULE.subprocess.CompletedProcess([], 0, "", ""),
+            MODULE.subprocess.CompletedProcess([], 0, "", ""),
+        ]
+        warnings: list[str] = []
+        original = MODULE.enable_oplus_sched_assist(adb, warnings)
+        self.assertEqual(original, "0")
+        self.assertEqual(warnings, [])
+        self.assertIn("echo 1 >", adb.shell.call_args_list[1].args[0])
+        MODULE.restore_oplus_sched_assist(adb, original, warnings)
+        self.assertEqual(warnings, [])
+        self.assertIn("echo 0 >", adb.shell.call_args_list[2].args[0])
+
+    def test_noop_when_node_already_enabled(self) -> None:
+        adb = mock.Mock()
+        adb.shell.return_value = MODULE.subprocess.CompletedProcess([], 0, "1\n", "")
+        warnings: list[str] = []
+        original = MODULE.enable_oplus_sched_assist(adb, warnings)
+        self.assertIsNone(original)
+        self.assertEqual(warnings, [])
+        self.assertEqual(adb.shell.call_count, 1)
+
+    def test_graceful_degradation_when_missing_or_unwritable(self) -> None:
+        cases = [
+            ("missing", [MODULE.subprocess.CompletedProcess([], 0, "__MISSING__\n", "")], "not found"),
+            ("noperm", [MODULE.subprocess.CompletedProcess([], 0, "__NOPERM__\n", "")], "no permission"),
+            ("probe_err", [MODULE.subprocess.CompletedProcess([], 1, "", "err")], "failed to inspect"),
+            (
+                "write_err",
+                [
+                    MODULE.subprocess.CompletedProcess([], 0, "0\n", ""),
+                    MODULE.subprocess.CompletedProcess([], 1, "", "Permission denied"),
+                ],
+                "failed to enable",
+            ),
+        ]
+        for label, responses, expected in cases:
+            with self.subTest(label=label):
+                adb = mock.Mock()
+                adb.shell.side_effect = responses
+                warnings: list[str] = []
+                with redirect_stderr(StringIO()):
+                    original = MODULE.enable_oplus_sched_assist(adb, warnings)
+                self.assertIsNone(original)
+                self.assertEqual(len(warnings), 1)
+                self.assertIn(expected, warnings[0])
+
+    def test_capture_toggles_and_restores_sched_assist_on_success_failure_and_degrade(self) -> None:
+        node = MODULE.OPLUS_SCHED_ASSIST_DEBUG_PATH
+
+        class FakeOplusAdb:
+            next_pid = 400
+            initial_value: str | None = "0"
+            ready_status = 0
+            instances: list["FakeOplusAdb"] = []
+
+            def __init__(self, _exe: str, _serial: str | None, _root: str | None = None):
+                self.alive: dict[int, bool] = {}
+                self.node_value = self.initial_value
+                self.value_at_perfetto_start: str | None = None
+                FakeOplusAdb.instances.append(self)
+
+            @staticmethod
+            def result(returncode: int = 0, stdout: str = ""):
+                return MODULE.subprocess.CompletedProcess([], returncode, stdout, "")
+
+            def run(self, *args: str, check: bool = True):
+                if args == ("get-state",):
+                    return self.result(stdout="device\n")
+                return self.result()
+
+            def shell(self, script: str, *, check: bool = True):
+                if node in script:
+                    if "__MISSING__" in script:
+                        if self.node_value is None:
+                            return self.result(stdout="__MISSING__\n")
+                        return self.result(stdout=f"{self.node_value}\n")
+                    match = MODULE.re.match(r"echo (\S+) > ", script)
+                    if match:
+                        self.node_value = match.group(1)
+                        return self.result()
+                if script == "toybox timeout -s KILL 3 perfetto --help":
+                    return self.result(returncode=1, stdout="--txt -c CONFIG -o TRACE --notify-fd FD")
+                values = {
+                    "id -u": "0\n",
+                    "command -v perfetto": "/system/bin/perfetto\n",
+                    "getprop ro.serialno": "SERIAL1\n",
+                    "getprop ro.product.device": "test-device\n",
+                    "getprop ro.build.fingerprint": "test/fingerprint\n",
+                    "uname -a": "Linux test 6.6 aarch64\n",
+                    "cat /proc/sys/kernel/random/boot_id": "boot-123\n",
+                }
+                if script in values:
+                    return self.result(stdout=values[script])
+                if script.endswith("& echo $!"):
+                    if script.startswith("perfetto "):
+                        self.value_at_perfetto_start = self.node_value
+                    pid = self.next_pid
+                    FakeOplusAdb.next_pid += 1
+                    self.alive[pid] = True
+                    return self.result(stdout=f"{pid}\n")
+                if script.startswith("grep -Fq -- 'begin trace...' "):
+                    return self.result()
+                if "od -An -tu1 -N1" in script:
+                    return self.result(stdout=f"{self.ready_status}\n")
+                match = MODULE.re.match(r"test -r /proc/([0-9]+)/cmdline && ", script)
+                if match:
+                    return self.result(0 if self.alive.get(int(match.group(1)), False) else 1)
+                match = MODULE.re.fullmatch(r"kill -(?:INT|TERM) ([0-9]+)", script)
+                if match:
+                    self.alive[int(match.group(1))] = False
+                    return self.result()
+                if script.startswith("test -s "):
+                    return self.result()
+                if script.startswith("test -e "):
+                    return self.result(returncode=1)
+                return self.result()
+
+            def push(self, _source: Path, _destination: str) -> None:
+                pass
+
+            def pull(self, source: str, destination: Path) -> None:
+                if source.endswith("anettrace-events.jsonl"):
+                    destination.write_bytes(
+                        (ROOT / "tests" / "fixtures" / "perfetto-events.jsonl").read_bytes()
+                    )
+                elif source.endswith(".pftrace"):
+                    destination.write_bytes(b"system-trace")
+                else:
+                    destination.write_text("mock log\n", encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "anettrace"
+            binary.write_bytes(b"mock-binary")
+
+            # 1. Default oplus profile enables before Perfetto and restores on exit.
+            args = MODULE.parse_args(
+                ["--uid", "10000", "--duration", "1", "--skip-convert",
+                 "--anettrace", str(binary), "--out", str(root / "ok")]
+            )
+            self.assertEqual(args.profile, "oplus")
+            FakeOplusAdb.initial_value = "0"
+            FakeOplusAdb.ready_status = 0
+            FakeOplusAdb.instances.clear()
+            with mock.patch.object(MODULE, "Adb", FakeOplusAdb), redirect_stderr(StringIO()):
+                manifest_path = MODULE.capture(args)
+            adb_ok = FakeOplusAdb.instances[-1]
+            self.assertEqual(adb_ok.value_at_perfetto_start, "1")
+            self.assertEqual(adb_ok.node_value, "0")
+            manifest = MODULE.json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["profile"], "oplus")
+            self.assertEqual(manifest["warnings"], [])
+
+            # 2. Failure during Perfetto readiness still restores debug_enabled.
+            args.out = root / "fail"
+            FakeOplusAdb.ready_status = 1
+            with mock.patch.object(MODULE, "Adb", FakeOplusAdb), redirect_stderr(StringIO()):
+                with self.assertRaises(MODULE.CaptureError):
+                    MODULE.capture(args)
+            adb_fail = FakeOplusAdb.instances[-1]
+            self.assertEqual(adb_fail.value_at_perfetto_start, "1")
+            self.assertEqual(adb_fail.node_value, "0")
+
+            # 3. Missing node degrades gracefully with warning.
+            args.out = root / "missing"
+            FakeOplusAdb.initial_value = None
+            FakeOplusAdb.ready_status = 0
+            with mock.patch.object(MODULE, "Adb", FakeOplusAdb), redirect_stderr(StringIO()):
+                missing_manifest_path = MODULE.capture(args)
+            missing_manifest = MODULE.json.loads(missing_manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(missing_manifest["status"], "success")
+            self.assertTrue(any("not found" in w for w in missing_manifest["warnings"]))
+
+            # 4. Custom --perfetto-config does not touch sched_assist node.
+            custom = root / "custom.pbtxt"
+            custom.write_text("buffers { size_kb: 1024 }\n", encoding="utf-8")
+            args.perfetto_config = custom
+            args.out = root / "custom"
+            FakeOplusAdb.initial_value = "0"
+            with mock.patch.object(MODULE, "Adb", FakeOplusAdb), redirect_stderr(StringIO()):
+                MODULE.capture(args)
+            adb_custom = FakeOplusAdb.instances[-1]
+            self.assertEqual(adb_custom.value_at_perfetto_start, "0")
+            self.assertEqual(adb_custom.node_value, "0")
 
 
 if __name__ == "__main__":

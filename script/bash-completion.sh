@@ -1,4 +1,14 @@
-complete -W '-s --saddr -d --daddr --addr -p -D --dport -S --sport -P --port
+_anettrace_complete() {
+    local cur prev
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+
+    if [ "$prev" = "--trace-profile" ]; then
+        COMPREPLY=( $(compgen -W 'oplus ui sched full' -- "$cur") )
+        return 0
+    fi
+
+    COMPREPLY=( $(compgen -W '-s --saddr -d --daddr --addr -p -D --dport -S --sport -P --port
              --netns --netns-current --pid --uid --min-latency --pkt-len
              --tcp-flags --pkt-len --tcp-rtt --tcp--srtt
 
@@ -14,4 +24,7 @@ complete -W '-s --saddr -d --daddr --addr -p -D --dport -S --sport -P --port
              --tiny-show --trace-stack --trace-matcher --trace-noclone
              --func-stats --rate-limit --btf-path
 
-             -v --debug --verifier-stats --libbpf-debug --bpf-debug -h --help -V --version' anettrace
+             -v --debug --verifier-stats --libbpf-debug --bpf-debug -h --help -V --version' -- "$cur") )
+}
+
+complete -F _anettrace_complete anettrace

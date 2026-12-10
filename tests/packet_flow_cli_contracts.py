@@ -33,7 +33,7 @@ def main():
         (["--rx-context", "--perfetto-events", "/tmp/unused.jsonl", "--uid", "10000", "--tid", "0"],
          "--rx-context requires --uid without --tid/--pid"),
         (["--capture-trace", "--rx-context", "--uid", "10000", "--trace-profile", "invalid"],
-         "--trace-profile must be ui, sched, or full"),
+         "--trace-profile must be oplus, ui, sched, or full"),
         (["--capture-trace", "--system-trace-only", "--rx-context"],
          "--system-trace-only cannot be combined with --rx-context"),
         (["--capture-trace", "--system-trace-only", "--wakeup-chain"],
@@ -42,7 +42,7 @@ def main():
          "--system-trace-only cannot be combined with --tid"),
         # An accepted alias reaches the next independent argument validation.
         (["--capture-trace", "--tid", "12", "--trace-profile", "invalid"],
-         "--trace-profile must be ui, sched, or full"),
+         "--trace-profile must be oplus, ui, sched, or full"),
         (["--perfetto-events", "/tmp/unused.jsonl", "--trace-tags", "--socket-overview"],
          "--trace-tags cannot be combined with --socket-overview"),
     ]

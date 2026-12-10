@@ -50,6 +50,10 @@ if os.environ.get("FAKE_MODE") == "hang-before-output":
 trace = sys.stdout.buffer if args[4] == "-" else open(args[4], "wb")
 with open(os.environ["CONFIG_LOG"], "w") as log:
     log.write(config)
+if "OPLUS_DEBUG_PATH" in os.environ and "OPLUS_DEBUG_SNAPSHOT" in os.environ:
+    val = open(os.environ["OPLUS_DEBUG_PATH"]).read() if os.path.exists(os.environ["OPLUS_DEBUG_PATH"]) else "<missing>"
+    with open(os.environ["OPLUS_DEBUG_SNAPSHOT"], "w") as snap:
+        snap.write(val)
 with open(os.environ["PID_LOG"], "w") as log:
     log.write(str(os.getpid()))
 with open(os.environ["PID_LOG"] + ".all", "a") as log:
@@ -213,10 +217,12 @@ static int prepare_network(void) {
 }
 int main(int argc, char **argv) {
     int combined = getenv("COMBINED") != NULL;
+    const char *profile = getenv("CAPTURE_PROFILE");
+    if (!profile || !profile[0]) profile = "sched";
     if (argc != 5) return 2;
     signal(SIGINT, stop);
     signal(SIGTERM, stop);
-    if (trace_capture_start(argv[1], atoi(argv[2]), "sched",
+    if (trace_capture_start(argv[1], atoi(argv[2]), profile,
                             argv[4][0] ? argv[4] : NULL,
                             atoi(argv[3]), combined ? prepare_network : NULL, &stopped)) {
         int status;
@@ -276,6 +282,7 @@ typedef unsigned long long u64;
         (cls.perfetto_root / "configs").mkdir(parents=True)
         (cls.perfetto_root / "traces").mkdir()
         cmd = ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+               "-DANETTRACE_TEST_OPLUS_DEBUG_ENV",
                "-Dpoll=capture_test_poll", "-Dclock_gettime=capture_test_clock_gettime",
                "-Dfork=capture_test_fork", "-Dkill=capture_test_kill",
                f"-I{base}", f"-I{ROOT / 'src'}"]
@@ -631,6 +638,89 @@ class SystemOnlyCaptureTest(CaptureTestCase):
                 existing.unlink()
                 self.assert_clean()
 
+    def test_oplus_profile_enables_and_restores_sched_assist_debug_node(self):
+        node = self.base / "debug_enabled"
+        snapshot = self.base / "debug_snapshot"
+        node.write_text("0\n")
+        self.env.update(
+            CAPTURE_PROFILE="oplus",
+            ANETTRACE_OPLUS_DEBUG_PATH=str(node),
+            OPLUS_DEBUG_PATH=str(node),
+            OPLUS_DEBUG_SNAPSHOT=str(snapshot),
+        )
+        result = self.run_capture()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = self.log.read_text()
+        self.assertIn("size_kb: 98304", config)
+        self.assertIn("buffer_size_kb: 24576", config)
+        self.assertIn('atrace_categories: "ftrace_print"', config)
+        self.assertIn('ftrace_events: "ftrace/print"', config)
+        self.assertIn('android.surfaceflinger.frametimeline', config)
+        self.assertEqual(snapshot.read_text(), "1\n")
+        self.assertEqual(node.read_text(), "0\n")
+        self.assert_clean()
+
+    def test_oplus_profile_restores_sched_assist_debug_node_on_abort(self):
+        node = self.base / "debug_enabled"
+        snapshot = self.base / "debug_snapshot"
+        node.write_text("0\n")
+        self.env.update(
+            CAPTURE_PROFILE="oplus",
+            FAKE_MODE="fail",
+            ANETTRACE_OPLUS_DEBUG_PATH=str(node),
+            OPLUS_DEBUG_PATH=str(node),
+            OPLUS_DEBUG_SNAPSHOT=str(snapshot),
+        )
+        result = self.run_capture()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(snapshot.read_text(), "1\n")
+        self.assertEqual(node.read_text(), "0\n")
+        self.assert_failed_cleanup(result.stderr)
+
+    def test_oplus_profile_preserves_already_enabled_sched_assist_node(self):
+        node = self.base / "debug_enabled"
+        snapshot = self.base / "debug_snapshot"
+        node.write_text("1\n")
+        self.env.update(
+            CAPTURE_PROFILE="oplus",
+            ANETTRACE_OPLUS_DEBUG_PATH=str(node),
+            OPLUS_DEBUG_PATH=str(node),
+            OPLUS_DEBUG_SNAPSHOT=str(snapshot),
+        )
+        result = self.run_capture()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(snapshot.read_text(), "1\n")
+        self.assertEqual(node.read_text(), "1\n")
+        self.assert_clean()
+
+    def test_oplus_profile_degrades_gracefully_when_node_missing_or_readonly(self):
+        missing = self.base / "missing_debug_enabled"
+        self.env.update(
+            CAPTURE_PROFILE="oplus",
+            ANETTRACE_OPLUS_DEBUG_PATH=str(missing),
+        )
+        result = self.run_capture()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"not found", result.stderr)
+        self.assertGreater(self.output.stat().st_size, 0)
+        self.output.unlink()
+        self.assert_clean()
+
+        if os.geteuid() != 0:
+            readonly = self.base / "readonly_debug_enabled"
+            readonly.write_text("0\n")
+            readonly.chmod(0o444)
+            try:
+                self.env["ANETTRACE_OPLUS_DEBUG_PATH"] = str(readonly)
+                result = self.run_capture()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(b"cannot write", result.stderr)
+                self.assertEqual(readonly.read_text(), "0\n")
+                self.assertGreater(self.output.stat().st_size, 0)
+                self.assert_clean()
+            finally:
+                readonly.chmod(0o600)
+
 
 class AndroidSystemOnlyCaptureTest(SystemOnlyCaptureTest):
     def setUp(self):
@@ -688,6 +778,19 @@ class SystemOnlyCliTest(CaptureTestCase):
                                 capture_output=True, timeout=5)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"--system-trace-only requires --capture-trace", result.stderr)
+
+    def test_default_oplus_profile_succeeds_without_root_or_debug_node(self):
+        self.assertNotEqual(os.geteuid(), 0, "CLI regression must run without root")
+        cmd = [os.environ["ANETTRACE_TEST_BIN"], "--capture-trace",
+               "--system-trace-only", "--duration", "1",
+               "--output", str(self.output)]
+        result = subprocess.run(cmd, env=self.env, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = self.log.read_text()
+        self.assertIn('atrace_categories: "ftrace_print"', config)
+        self.assertIn('ftrace_events: "ftrace/print"', config)
+        self.assertGreater(self.output.stat().st_size, 0)
+        self.assert_clean()
 
 
 if __name__ == "__main__":
