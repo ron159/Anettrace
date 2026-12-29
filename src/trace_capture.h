@@ -15,6 +15,7 @@ int trace_capture_start(const char *output, __u32 duration_s,
 			const volatile sig_atomic_t *stop);
 int trace_capture_wait_system(volatile sig_atomic_t *stop);
 const char *trace_capture_network_path(void);
+const char *trace_capture_output_path(void);
 void trace_capture_stop(void);
 int trace_capture_finish(void);
 void trace_capture_abort(void);

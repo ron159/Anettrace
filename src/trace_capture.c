@@ -1406,6 +1406,11 @@ const char *trace_capture_network_path(void)
 	return capture.network_trace[0] ? capture.network_trace : NULL;
 }
 
+const char *trace_capture_output_path(void)
+{
+	return capture.output;
+}
+
 void trace_capture_stop(void)
 {
 	if (!capture.started || capture.stop_requested || capture.child_reaped)

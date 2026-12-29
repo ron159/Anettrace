@@ -16,6 +16,7 @@
 #include "traffic.h"
 #include "perfetto_export.h"
 #include "trace_capture.h"
+#include "tcpdump.h"
 
 arg_config_t config = {
 	.name = "anettrace",
@@ -283,6 +284,12 @@ static void do_parse_args(int argc, char *argv[])
 			.lname = "capture-trace", .dest = &trace_args->capture_trace,
 			.type = OPTION_BOOL,
 			.desc = "capture system plus Anettrace events without terminal trace output",
+		},
+		{
+			.lname = "tcpdump", .dest = &trace_args->tcpdump,
+			.type = OPTION_BOOL,
+			.desc = "with --capture-trace: tcpdump -i any to a sibling .pcapng;\n"
+				"                     full packets across all UIDs, filters only limit thread annotations",
 		},
 		{
 			.lname = "system-trace-only", .dest = &trace_args->system_trace_only,
@@ -590,6 +597,10 @@ static void do_parse_args(int argc, char *argv[])
 		pr_err("--traffic cannot be combined with --perfetto-events\n");
 		goto err;
 	}
+	if (trace_args->tcpdump && !trace_args->capture_trace) {
+		pr_err("--tcpdump requires --capture-trace\n");
+		goto err;
+	}
 	if (trace_args->capture_trace && trace_args->perfetto_events) {
 		pr_err("--capture-trace and --perfetto-events are separate output modes\n");
 		goto err;
@@ -877,6 +888,14 @@ int main(int argc, char *argv[])
 					trace_ctx.args.ring_buffer, prepare_network_capture,
 					&system_capture_stop))
 			goto err;
+		if (trace_ctx.args.tcpdump) {
+			capture_err = tcpdump_start(trace_capture_output_path(),
+				trace_ctx.args.ring_buffer ? trace_ctx.args.duration : 0);
+			if (capture_err) {
+				pr_err("failed to start tcpdump -i any: %s\n", strerror(-capture_err));
+				goto err;
+			}
+		}
 		if ((trace_ctx.args.ring_buffer ?
 		     perfetto_export_native_open_ring(
 			     trace_capture_network_path(),
@@ -903,17 +922,19 @@ int main(int argc, char *argv[])
 	finish_trace();
 	if (poll_err) {
 		pr_err("trace polling failed: %s\n", strerror(-poll_err));
+		tcpdump_finish(false);
 		trace_capture_abort();
 		return -1;
 	}
 	if (perfetto_export_failed()) {
 		pr_err("failed to write Anettrace Perfetto events\n");
+		tcpdump_finish(false);
 		trace_capture_abort();
 		return -1;
 	}
 	if (trace_ctx.args.capture_trace) {
 		capture_err = trace_capture_finish();
-		if (capture_err)
+		if (tcpdump_finish(!capture_err) || capture_err)
 			return -1;
 	}
 	/* Finish draining and preserve the output and its loss counts, but
@@ -926,6 +947,7 @@ err:
 	if (traffic_started)
 		traffic_stop(false);
 	perfetto_export_close(0);
+	tcpdump_finish(false);
 	trace_capture_abort();
 	return -1;
 }
