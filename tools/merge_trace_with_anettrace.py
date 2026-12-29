@@ -88,6 +88,7 @@ def validate_native_trace(path: Path, read_markers: list[tuple[int, int]] | None
     # Trace is a stream of length-delimited field 1 records. Parsing it as
     # one protobuf exhausts memory and fails once a capture reaches 2 GiB.
     count = 0
+    sequences: set[tuple[int, int]] = set()
     try:
         with path.open("rb") as source:
             while tag := source.read(1):
@@ -95,6 +96,25 @@ def validate_native_trace(path: Path, read_markers: list[tuple[int, int]] | None
                 packet = proto.parse_length_prefixed(TracePacket, source) if tag == b"\x0a" else None
                 if packet is None:
                     raise ValueError("invalid Trace.packet framing")
+                # The first packet can carry the loss flag even on legacy
+                # producers with no explicit first_packet_on_sequence field.
+                sequence = packet.machine_id, packet.trusted_packet_sequence_id
+                if packet.previous_packet_dropped and (
+                    packet.previous_packet_dropped > 1 or not packet.trusted_packet_sequence_id
+                    or (sequence in sequences and not packet.first_packet_on_sequence)
+                ):
+                    raise MergeError(f"Perfetto packet loss in sequence {sequence} at byte {start}: {path}")
+                sequences.add(sequence)
+                if packet.HasField("trace_stats"):
+                    stats = packet.trace_stats
+                    if stats.flushes_failed or stats.final_flush_outcome == 2 or any(
+                        b.bytes_overwritten or b.chunks_overwritten or b.chunks_discarded
+                        or b.patches_failed or b.abi_violations or b.trace_writer_packet_loss
+                        for b in stats.buffer_stats
+                    ):
+                        raise MergeError(f"Perfetto buffer loss or failed flush at byte {start}: {path}")
+                if packet.HasField("ftrace_events") and (packet.ftrace_events.lost_events or packet.ftrace_events.error):
+                    raise MergeError(f"Perfetto ftrace event loss at byte {start}: {path}")
                 if read_markers is not None and packet.service_event.read_tracing_buffers_completed:
                     read_markers.append((start, source.tell()))
                 count += 1
@@ -220,6 +240,7 @@ def merge_inputs(
     manifest: Path | None,
 ) -> tuple[str, list[str]]:
     if supports_util_merge(trace_processor):
+        validate_native_trace(system_trace)
         command = [
             str(trace_processor),
             "util",

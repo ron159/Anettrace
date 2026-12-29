@@ -24,6 +24,28 @@ SPEC.loader.exec_module(MODULE)
 
 
 class NativeTraceValidationTest(unittest.TestCase):
+    def test_stream_rejects_loss_even_without_a_final_statistics_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Path(directory) / "system.pftrace"
+            for packet in (b"\x0a\x07\x9a\x02\x04\x0a\x02\x68\x01",
+                           b"\x0a\x04\x0a\x02\x18\x01",
+                           b"\x0a\x05\x9a\x02\x02\x78\x02"):
+                trace.write_bytes(packet)
+                with self.assertRaisesRegex(MODULE.MergeError, "loss"):
+                    MODULE.validate_native_trace(trace)
+
+    def test_dropped_packet_flag_is_normal_only_at_sequence_start(self) -> None:
+        # Older producers also mark the first packet, without field 87.
+        first = b"\x0a\x05\x50\x01\xd0\x02\x01"
+        other = b"\x0a\x05\xd0\x02\x01\x50\x02"
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Path(directory) / "gaps.pftrace"
+            trace.write_bytes(first + other)
+            self.assertEqual(MODULE.validate_native_trace(trace), 2)
+            trace.write_bytes(first + other + first)
+            with self.assertRaisesRegex(MODULE.MergeError, "packet loss"):
+                MODULE.validate_native_trace(trace)
+
     def test_streamed_trace_is_validated_packet_by_packet(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             trace = Path(directory) / "stream.pftrace"

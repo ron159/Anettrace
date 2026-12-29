@@ -38,7 +38,8 @@ static int write_all(int fd, const char *text)
 	return 0;
 }
 
-static char *render(const char *input, uint32_t duration_s, bool ring_buffer)
+static char *render_config(const char *input, uint32_t duration_s, bool ring_buffer,
+			   bool flush_on_write)
 {
 	char input_path[] = "/tmp/anettrace-config-input-XXXXXX";
 	char output_path[] = "/tmp/anettrace-config-output-XXXXXX";
@@ -52,7 +53,7 @@ static char *render(const char *input, uint32_t duration_s, bool ring_buffer)
 	CHECK(write_all(input_fd, input) == 0);
 	CHECK(close(input_fd) == 0);
 	CHECK(perfetto_config_write_custom(output_fd, input_path, duration_s,
-					  ring_buffer) == 0);
+					  ring_buffer, flush_on_write) == 0);
 	CHECK(lseek(output_fd, 0, SEEK_SET) == 0);
 	result = calloc(1, 16384);
 	CHECK(result != NULL);
@@ -62,6 +63,11 @@ static char *render(const char *input, uint32_t duration_s, bool ring_buffer)
 	CHECK(unlink(input_path) == 0);
 	CHECK(unlink(output_path) == 0);
 	return result;
+}
+
+static char *render(const char *input, uint32_t duration_s, bool ring_buffer)
+{
+	return render_config(input, duration_s, ring_buffer, false);
 }
 
 static void test_finite_capture_owns_top_level_duration(void)
@@ -134,6 +140,18 @@ static void test_custom_file_settings(void)
 	output = render("max_file_size_bytes: 2000000\nfile_write_period_ms: 250", 30, true);
 	CHECK(!strcmp(output, "max_file_size_bytes: 2000000\nfile_write_period_ms: 250\n"
 		      "write_into_file: true\n"));
+	free(output);
+	output = render_config("# flush_period_ms: 500\nwrite_into_file: true", 30, true, true);
+	CHECK(strstr(output, "write_flush_mode: WRITE_FLUSH_ENABLED\n") != NULL);
+	free(output);
+	output = render_config("write_flush_mode: WRITE_FLUSH_DISABLED", 30, false, true);
+	CHECK(strstr(output, "WRITE_FLUSH_ENABLED") == NULL);
+	free(output);
+	output = render_config("flush_period_ms: 555", 30, false, true);
+	CHECK(strstr(output, "write_flush_mode") == NULL);
+	free(output);
+	output = render_config("write_into_file: false", 30, false, true);
+	CHECK(strstr(output, "write_flush_mode") == NULL);
 	free(output);
 }
 

@@ -26,9 +26,15 @@ struct ftrace_cpu {
 	uint64_t sequence, cpu, overrun, commit_overrun, dropped;
 };
 
+struct packet_sequence {
+	struct packet_sequence *next;
+	uint64_t id;
+};
+
 struct copy_state {
 	struct byte_buffer deferred_reads;
 	struct ftrace_cpu *baselines;
+	struct packet_sequence *sequences;
 	bool setup_errors;
 };
 
@@ -748,11 +754,31 @@ static int check_ftrace(struct copy_state *state, const struct wire_field *messa
 	return 0;
 }
 
+/* A sparse writer may lose a chunk after the last TraceStats snapshot.
+ * Perfetto also marks the first packet of each sequence as dropped, even
+ * on older producers that do not emit first_packet_on_sequence. */
+static int check_sequence(struct copy_state *state, uint64_t id, bool dropped)
+{
+	struct packet_sequence *seq;
+
+	for (seq = state->sequences; seq; seq = seq->next)
+		if (seq->id == id)
+			return dropped ? -ENOBUFS : 0;
+	seq = malloc(sizeof(*seq));
+	if (!seq)
+		return -ENOMEM;
+	seq->id = id;
+	seq->next = state->sequences;
+	state->sequences = seq;
+	return 0;
+}
+
 static int check_packet(struct copy_state *state, const unsigned char *cursor,
 			const unsigned char *end, bool *read_completed)
 {
 	struct wire_field ftrace_stats = {};
-	uint64_t sequence = 0;
+	uint64_t sequence = 0, machine = 0, dropped = 0;
+	bool first = false;
 
 	while (cursor < end) {
 		struct wire_field field;
@@ -760,8 +786,14 @@ static int check_packet(struct copy_state *state, const unsigned char *cursor,
 
 		if (err)
 			return err;
-		if (field.number == 10 && field.wire == 0)
-			sequence = field.value;
+		if (field.wire == 0) {
+			switch (field.number) {
+			case 10: sequence = field.value; break;
+			case 42: dropped = field.value; break;
+			case 87: first = field.value; break;
+			case 98: machine = field.value; break;
+			}
+		}
 		if (field.wire != 2)
 			continue;
 		if (field.number == 35) { /* TracePacket.trace_stats */
@@ -780,7 +812,17 @@ static int check_packet(struct copy_state *state, const unsigned char *cursor,
 		if (err)
 			return err;
 	}
-	/* The sequence id can follow the FtraceStats payload. */
+	/* The id can follow both the loss flag and the FtraceStats payload. */
+	if (dropped > 1 || (dropped && !sequence))
+		return -ENOBUFS;
+	if (sequence) {
+		int err;
+
+		sequence |= machine << 32;
+		err = check_sequence(state, sequence, dropped && !first);
+		if (err)
+			return err;
+	}
 	return ftrace_stats.payload ? check_ftrace(state, &ftrace_stats, sequence) : 0;
 }
 
@@ -915,6 +957,12 @@ int perfetto_copy_checked(int input_fd, int output_fd, bool *setup_errors)
 		err = write_exact(output_fd, copy.deferred_reads.data, copy.deferred_reads.size);
 	if (setup_errors)
 		*setup_errors = copy.setup_errors;
+	while (copy.sequences) {
+		struct packet_sequence *seq = copy.sequences;
+
+		copy.sequences = seq->next;
+		free(seq);
+	}
 	while (copy.baselines) {
 		struct ftrace_cpu *cpu = copy.baselines;
 

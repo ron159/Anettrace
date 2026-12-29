@@ -152,7 +152,8 @@ static bool field_is(const char *name, size_t length, const char *expected)
 }
 
 static int write_without_top_level_duration(int fd, const char *text,
-					    size_t size, bool *add_write, bool *add_period)
+					    size_t size, bool *add_write, bool *add_period,
+					    bool *add_flush)
 {
 	enum scan_state state = SCAN_NORMAL;
 	char quote = '\0';
@@ -217,7 +218,7 @@ static int write_without_top_level_duration(int fd, const char *text,
 		/* Comments and whitespace may separate the field from its value. */
 		if (read_write_value && character != ':' && !isspace((unsigned char)character)) {
 			if (character == 'f' || character == 'F' || character == '0')
-				*add_period = false;
+				*add_period = *add_flush = false;
 			read_write_value = false;
 		}
 		if (character == '{' || character == '<' || character == '[') {
@@ -243,9 +244,13 @@ static int write_without_top_level_duration(int fd, const char *text,
 				*add_write = false;
 				read_write_value = true;
 			} else if (field_is(text + index, length, "output_path")) {
-				*add_write = *add_period = false;
+				*add_write = *add_period = *add_flush = false;
 			} else if (field_is(text + index, length, "file_write_period_ms")) {
 				*add_period = false;
+			} else if (field_is(text + index, length, "write_flush_mode") ||
+				   field_is(text + index, length, "flush_period_ms") ||
+				   field_is(text + index, length, "no_flush_before_write_into_file")) {
+				*add_flush = false;
 			}
 			if (field_is(text + index, length, "duration_ms") &&
 			    (field_end = duration_field_end(text, size, index))) {
@@ -265,10 +270,11 @@ static int write_without_top_level_duration(int fd, const char *text,
 }
 
 int perfetto_config_write_custom(int output_fd, const char *input_path,
-				 uint32_t duration_s, bool ring_buffer)
+				 uint32_t duration_s, bool ring_buffer, bool flush_on_write)
 {
 	/* Custom traces can have much smaller central buffers than our presets. */
 	static const char write_period[] = "file_write_period_ms: 250\n";
+	static const char flush[] = "write_flush_mode: WRITE_FLUSH_ENABLED\n";
 	char duration_line[64];
 	char *text = NULL;
 	bool add_write = true, add_period = true;
@@ -284,7 +290,8 @@ int perfetto_config_write_custom(int output_fd, const char *input_path,
 		free(text);
 		return -ENODATA;
 	}
-	err = write_without_top_level_duration(output_fd, text, size, &add_write, &add_period);
+	err = write_without_top_level_duration(output_fd, text, size, &add_write,
+					       &add_period, &flush_on_write);
 	if (err)
 		goto out;
 	if (text[size - 1] != '\n') {
@@ -297,6 +304,8 @@ int perfetto_config_write_custom(int output_fd, const char *input_path,
 		err = write_all(output_fd, PERFETTO_WRITE_INTO_FILE, strlen(PERFETTO_WRITE_INTO_FILE));
 	if (!err && add_period)
 		err = write_all(output_fd, write_period, sizeof(write_period) - 1);
+	if (!err && flush_on_write)
+		err = write_all(output_fd, flush, sizeof(flush) - 1);
 	if (err || ring_buffer)
 		goto out;
 	length = snprintf(duration_line, sizeof(duration_line),

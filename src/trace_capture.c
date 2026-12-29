@@ -71,6 +71,7 @@ static struct capture_state capture;
 
 static const char sched_perfetto_config[] =
 	"buffers: { size_kb: 32768 fill_policy: RING_BUFFER }\n"
+	"buffers: { size_kb: 2048 fill_policy: RING_BUFFER }\n"
 	"data_sources: { config { name: \"linux.ftrace\" target_buffer: 0 "
 	"ftrace_config {\n"
 	"ftrace_events: \"sched/sched_switch\"\n"
@@ -81,7 +82,7 @@ static const char sched_perfetto_config[] =
 	"ftrace_events: \"power/suspend_resume\"\n"
 	"%s"
 	"} } }\n"
-	"data_sources: { config { name: \"linux.process_stats\" target_buffer: 0 "
+	"data_sources: { config { name: \"linux.process_stats\" target_buffer: 1 "
 	"process_stats_config { scan_all_processes_on_start: true "
 	"proc_stats_poll_ms: 1000 } } }\n"
 	"%s"
@@ -485,6 +486,8 @@ static void oplus_sched_assist_restore(void)
 		pr_warn("failed to restore %s: %s\n", path, strerror(-err));
 }
 
+static bool perfetto_supports_write_flush(void);
+
 static int write_config(__u32 duration_s, const char *profile,
 			const char *custom_config, bool ring_buffer)
 {
@@ -507,7 +510,7 @@ static int write_config(__u32 duration_s, const char *profile,
 	capture.config_created = true;
 	if (custom_config) {
 		err = perfetto_config_write_custom(fd, custom_config, duration_s,
-						   ring_buffer);
+						   ring_buffer, perfetto_supports_write_flush());
 		goto close_config;
 	}
 
@@ -757,11 +760,10 @@ static int stop_perfetto(int *status)
 	return err;
 }
 
-static int perfetto_supports_notify(bool *supported)
+static int perfetto_info(const char *option, char *text, size_t size)
 {
 	struct timespec start, now;
 	struct pollfd input;
-	char help[16384];
 	size_t used = 0;
 	int help_pipe[2], status, err = 0;
 	pid_t pid;
@@ -775,8 +777,8 @@ static int perfetto_supports_notify(bool *supported)
 		    dup2(help_pipe[1], STDERR_FILENO) < 0)
 			_exit(126);
 		close(help_pipe[1]);
-		execl("/system/bin/perfetto", "perfetto", "--help", NULL);
-		execlp("perfetto", "perfetto", "--help", NULL);
+		execl("/system/bin/perfetto", "perfetto", option, NULL);
+		execlp("perfetto", "perfetto", option, NULL);
 		_exit(127);
 	}
 	close(help_pipe[1]);
@@ -815,7 +817,7 @@ static int perfetto_supports_notify(bool *supported)
 			err = -EIO;
 			break;
 		}
-		count = read(input.fd, help + used, sizeof(help) - 1 - used);
+		count = read(input.fd, text + used, size - 1 - used);
 		if (count < 0) {
 			err = -errno;
 			break;
@@ -823,7 +825,7 @@ static int perfetto_supports_notify(bool *supported)
 		if (!count)
 			break;
 		used += count;
-		if (used == sizeof(help) - 1) {
+		if (used == size - 1) {
 			err = -EOVERFLOW;
 			break;
 		}
@@ -841,7 +843,28 @@ out:
 	/* Perfetto's normal --help path exits with 1 on Android. */
 	if (!WIFEXITED(status) || WEXITSTATUS(status) > 1)
 		return -ECHILD;
-	help[used] = '\0';
+	text[used] = '\0';
+	return 0;
+}
+
+static bool perfetto_supports_write_flush(void)
+{
+	char version[512];
+	unsigned int major;
+
+	/* v54 introduced AUTO, which can wait five seconds to flush sparse
+	 * writers even when we drain the central buffer four times a second. */
+	return !perfetto_info("--version", version, sizeof(version)) &&
+		sscanf(version, "Perfetto v%u", &major) == 1 && major >= 54;
+}
+
+static int perfetto_supports_notify(bool *supported)
+{
+	char help[16384];
+	int err = perfetto_info("--help", help, sizeof(help));
+
+	if (err)
+		return err;
 	if (!strstr(help, "--txt") ||
 	    (!strstr(help, "--config") && !strstr(help, "-c")) ||
 	    (!strstr(help, "--out") && !strstr(help, "-o")))

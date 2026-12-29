@@ -14,6 +14,9 @@ FAKE_PERFETTO = r'''
 import os, re, signal, sys, time
 args = sys.argv[1:]
 legacy = os.environ.get("FAKE_LEGACY") == "1"
+if args == ["--version"]:
+    print("Perfetto v53.0" if legacy else "Perfetto v54.0 (N/A)")
+    sys.exit(0)
 if args == ["--help"]:
     with open(os.environ["PROBE_PID_LOG"], "w") as log:
         log.write(str(os.getpid()))
@@ -113,11 +116,12 @@ if mode == "early-success":
     emit()
     time.sleep(0.4)
     sys.exit(0)
-if mode in ("overwritten", "lost-ftrace", "bad-page", "overrun", "no-sched", "truncated", "setup-warning"):
+if mode in ("overwritten", "sequence-gap", "lost-ftrace", "bad-page", "overrun", "no-sched", "truncated", "setup-warning"):
     def stats(phase, overrun):
         # FtraceStats, cpu 0. Existing overruns predate this session.
         return b"\x0a\x0b\x92\x02\x08\x08" + bytes([phase]) + b"\x12\x04\x08\x00\x18" + bytes([overrun])
     trace.write({"overwritten": b"\x0a\x07\x9a\x02\x04\x0a\x02\x68\x01",
+                 "sequence-gap": b"\x0a\x02\x50\x01\x0a\x05\xd0\x02\x01\x50\x01",
                  "lost-ftrace": b"\x0a\x04\x0a\x02\x18\x01",
                  "bad-page": b"\x0a\x04\x0a\x02\x42\x00",
                  "no-sched": b"\x0a\x17\x92\x02\x14\x3a\x12sched/sched_switch",
@@ -393,7 +397,7 @@ class SystemOnlyCaptureTest(CaptureTestCase):
         self.assertTrue(self.output.is_file())
 
     def test_early_exit_loss_or_truncation_never_publishes_an_incomplete_trace(self):
-        for mode in ("early-success", "overwritten", "lost-ftrace", "bad-page", "overrun", "no-sched", "truncated"):
+        for mode in ("early-success", "overwritten", "sequence-gap", "lost-ftrace", "bad-page", "overrun", "no-sched", "truncated"):
             for combined in (False, True):
                 with self.subTest(mode=mode, combined=combined):
                     self.output = self.base / f"{mode}-{combined}.pftrace"
@@ -412,7 +416,7 @@ class SystemOnlyCaptureTest(CaptureTestCase):
                     self.assertGreater(traces[0].stat().st_size, 0)
                     if combined:
                         self.assertEqual(Path(str(self.output) + ".anettrace.tmp").read_bytes(), b"network")
-                    if mode in ("overwritten", "lost-ftrace", "bad-page", "overrun", "no-sched"):
+                    if mode in ("overwritten", "sequence-gap", "lost-ftrace", "bad-page", "overrun", "no-sched"):
                         self.assertIn(b"trace is incomplete", result.stderr)
                     self.assert_failed_cleanup(result.stderr)
 
@@ -432,6 +436,7 @@ class SystemOnlyCaptureTest(CaptureTestCase):
                     self.assertEqual(config.count("write_into_file: true"), 1)
                     self.assertEqual(config.count("file_write_period_ms: 1000\n"), 1)
                     self.assertEqual(config.count("clear_period_ms: 5000"), 1)
+                    self.assertIn('name: "linux.process_stats" target_buffer: 1', config)
                     self.assertNotIn("max_file_size_bytes", config)
                     self.assertIn("compact_sched { enabled: true }", config)
                     self.assertIn("duration_ms: 62000" if combined else "duration_ms: 32000", config)
@@ -655,6 +660,7 @@ class SystemOnlyCaptureTest(CaptureTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("999999", self.log.read_text())
         self.assertIn("duration_ms: 32000", self.log.read_text())
+        self.assertIn("write_flush_mode: WRITE_FLUSH_ENABLED", self.log.read_text())
         self.assert_clean()
 
     def test_legacy_perfetto_without_notify_fd_captures(self):
@@ -672,6 +678,7 @@ class SystemOnlyCaptureTest(CaptureTestCase):
         result = self.run_capture(custom=custom)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("999999", self.log.read_text())
+        self.assertNotIn("write_flush_mode", self.log.read_text())
         self.assertTrue(self.output.read_bytes().startswith(b"\x0a"))
         self.assert_clean()
 

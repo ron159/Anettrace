@@ -145,7 +145,7 @@ def _field_lines(name: str, values: Iterable[str], indent: int) -> str:
     return "\n".join(f'{prefix}{name}: "{value}"' for value in values)
 
 
-def bound_perfetto_config(source: str, duration_s: int) -> str:
+def bound_perfetto_config(source: str, duration_s: int, *, flush_on_write: bool = False) -> str:
     """Bound the duration and default to streaming unless file settings were provided."""
     if not source.strip() or len(source.encode("utf-8")) > 4 * 1024 * 1024:
         raise CaptureError("custom Perfetto config must contain between 1 byte and 4 MiB")
@@ -158,6 +158,7 @@ def bound_perfetto_config(source: str, duration_s: int) -> str:
     parts: list[str] = []
     # Small custom buffers need more frequent draining than the built-in profiles.
     write, period = PERFETTO_WRITE, "file_write_period_ms: 250\n"
+    flush = "write_flush_mode: WRITE_FLUSH_ENABLED\n" if flush_on_write else ""
     index = 0
     while index < len(tokens):
         token = tokens[index][0]
@@ -166,13 +167,15 @@ def bound_perfetto_config(source: str, duration_s: int) -> str:
         elif token in ("}", ">", "]"):
             depth -= 1
         elif depth == 0 and token == "output_path":
-            write = period = ""
+            write = period = flush = ""
         elif depth == 0 and token == "write_into_file":
             write = ""
             if index + 2 < len(tokens) and tokens[index + 2][0].lower() in {"false", "f", "0"}:
-                period = ""
+                period = flush = ""
         elif depth == 0 and token == "file_write_period_ms":
             period = ""
+        elif depth == 0 and token in {"write_flush_mode", "flush_period_ms", "no_flush_before_write_into_file"}:
+            flush = ""
         elif depth == 0 and token == "duration_ms":
             if (index + 2 >= len(tokens) or tokens[index + 1][0] != ":" or
                 not re.fullmatch(r"[+-]?(?:0[xX][\da-fA-F]+|\d+)", tokens[index + 2][0])):
@@ -185,7 +188,7 @@ def bound_perfetto_config(source: str, duration_s: int) -> str:
                 cursor = tokens[index].end()
         index += 1
     parts.append(source[cursor:])
-    return "".join(parts).rstrip() + f"\n{write}{period}duration_ms: {duration_s * 1000}\n"
+    return "".join(parts).rstrip() + f"\n{write}{period}{flush}duration_ms: {duration_s * 1000}\n"
 
 
 def render_perfetto_config(profile: str, duration_s: int) -> str:
@@ -248,6 +251,7 @@ data_sources: {{
   size_kb: 32768
   fill_policy: RING_BUFFER
 }}
+buffers: {{ size_kb: 2048 fill_policy: RING_BUFFER }}
 data_sources: {{
   config {{
     name: "linux.ftrace"
@@ -261,7 +265,7 @@ data_sources: {{
 data_sources: {{
   config {{
     name: "linux.process_stats"
-    target_buffer: 0
+    target_buffer: 1
     process_stats_config {{
       scan_all_processes_on_start: true
       proc_stats_poll_ms: 1000
@@ -514,6 +518,13 @@ def stop_remote(
     return wait_remote(adb, process, 2.0)
 
 
+def perfetto_supports_write_flush(adb: Adb) -> bool:
+    # Before v54 the text parser does not know write_flush_mode.
+    result = adb.shell("toybox timeout -s KILL 3 perfetto --version", check=False)
+    version = re.search(r"Perfetto v(\d+)", result.stdout + result.stderr)
+    return result.returncode == 0 and version is not None and int(version[1]) >= 54
+
+
 def perfetto_supports_notify(adb: Adb) -> bool:
     result = adb.shell("toybox timeout -s KILL 3 perfetto --help", check=False)
     help_text = result.stdout + result.stderr
@@ -687,6 +698,22 @@ def convert_events(events: Path, output: Path) -> list[str]:
     if not output.is_file() or output.stat().st_size == 0:
         raise CaptureError("converter did not produce a non-empty Perfetto trace")
     return command
+
+
+def check_raw_packet_stream(trace: Path) -> bool:
+    # Raw capture must still work without the optional Python converter.
+    # SQL statistics alone can miss gaps after the last buffer snapshot.
+    if importlib.util.find_spec("perfetto") is None:
+        return False
+    try:
+        from merge_trace_with_anettrace import MergeError, validate_native_trace
+    except (ImportError, SystemExit):
+        return False
+    try:
+        validate_native_trace(trace)
+    except MergeError as error:
+        raise CaptureError(str(error)) from error
+    return True
 
 
 def check_raw_system_trace(trace: Path, processor: Path) -> dict[str, int]:
@@ -1212,7 +1239,8 @@ def capture(args: argparse.Namespace) -> Path:
             local_config = output_dir / "perfetto-config.pbtxt"
             if args.perfetto_config:
                 config_text = bound_perfetto_config(
-                    args.perfetto_config.read_text(encoding="utf-8"), collector_duration
+                    args.perfetto_config.read_text(encoding="utf-8"), collector_duration,
+                    flush_on_write=perfetto_supports_write_flush(adb),
                 )
             else:
                 config_text = render_perfetto_config(args.profile, collector_duration)
@@ -1458,7 +1486,12 @@ def capture(args: argparse.Namespace) -> Path:
         anettrace_trace = output_dir / "anettrace.pftrace"
         if args.skip_convert and args.profile != "none":
             warning = None
+            manifest["packet_stream_checked"] = check_raw_packet_stream(output_dir / "system.pftrace")
             if args.trace_processor:
+                if not manifest["packet_stream_checked"]:
+                    limited = "raw packet sequences unverified; install perfetto==0.57.2 to check sequence gaps"
+                    warnings.append(limited)
+                    print(f"warning: {limited}", file=sys.stderr)
                 metrics = check_raw_system_trace(output_dir / "system.pftrace", args.trace_processor)
                 manifest["system_integrity"] = metrics
                 if metrics["ftrace_setup_errors"]:
@@ -1468,7 +1501,7 @@ def capture(args: argparse.Namespace) -> Path:
                 if metrics["oplus_counters_without_value"]:
                     warning = f"{metrics['oplus_counters_without_value']} raw oplus_adfr_display_id counters lack values"
             else:
-                warning = "raw system trace is unverified; use --trace-processor to check for data loss"
+                warning = "raw system trace is unverified by Trace Processor; use --trace-processor to check for data loss"
             if warning:
                 warnings.append(warning)
                 print(f"warning: {warning}", file=sys.stderr)

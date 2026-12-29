@@ -56,6 +56,19 @@ duration_ms: 90000
         self.assertEqual(MODULE.bound_perfetto_config(enabled, 10),
                          enabled + "\nfile_write_period_ms: 250\nduration_ms: 10000\n")
 
+    def test_flush_on_write_respects_legacy_and_explicit_custom_settings(self) -> None:
+        adb = mock.Mock()
+        for version, supported in (("Perfetto v54.0 (N/A)", True), ("Perfetto v53.0", False), ("unknown", False)):
+            adb.shell.return_value = MODULE.subprocess.CompletedProcess([], 0, version, "")
+            self.assertEqual(MODULE.perfetto_supports_write_flush(adb), supported)
+        policy = "write_flush_mode: WRITE_FLUSH_ENABLED"
+        default = '# flush_period_ms: 1000\nwrite_into_file: true'
+        self.assertIn(policy, MODULE.bound_perfetto_config(default, 10, flush_on_write=True))
+        self.assertNotIn(policy, MODULE.bound_perfetto_config(default, 10))
+        for source in ("write_into_file: false", "write_flush_mode: WRITE_FLUSH_DISABLED",
+                       "flush_period_ms: 500", 'output_path: "custom"'):
+            self.assertNotIn(policy, MODULE.bound_perfetto_config(source, 10, flush_on_write=True))
+
     def test_oplus_profile_extends_ui_with_ftrace_print(self) -> None:
         config = MODULE.render_perfetto_config("oplus", 15)
         self.assertIn("size_kb: 98304", config)
@@ -78,6 +91,7 @@ duration_ms: 90000
     def test_sched_profile_is_small_and_has_suspend_events(self) -> None:
         config = MODULE.render_perfetto_config("sched", 7)
         self.assertIn("size_kb: 32768", config)
+        self.assertIn('name: "linux.process_stats"\n    target_buffer: 1', config)
         self.assertIn('ftrace_events: "sched/sched_switch"', config)
         self.assertIn('ftrace_events: "power/suspend_resume"', config)
         self.assertNotIn('ftrace_events: "ftrace/print"', config)
@@ -242,6 +256,16 @@ class CliContractTest(unittest.TestCase):
 
 
 class OutputValidationTest(unittest.TestCase):
+    def test_raw_packet_sequence_validation_is_optional_and_detects_gaps(self) -> None:
+        with mock.patch.object(MODULE.importlib.util, "find_spec", return_value=None):
+            self.assertFalse(MODULE.check_raw_packet_stream(Path("system")))
+        if importlib.util.find_spec("perfetto") is not None:
+            with tempfile.TemporaryDirectory() as directory, mock.patch.object(sys, "path", [str(ROOT / "tools"), *sys.path]):
+                trace = Path(directory) / "system.pftrace"
+                trace.write_bytes(b"\x0a\x02\x50\x01\x0a\x05\xd0\x02\x01\x50\x01")
+                with self.assertRaisesRegex(MODULE.CaptureError, "packet loss"):
+                    MODULE.check_raw_packet_stream(trace)
+
     def test_raw_capture_rejects_buffer_loss_without_converting_network_events(self) -> None:
         fields = ("overwritten_bytes,lost_buffer_chunks,lost_ftrace_events,missing_sched_switch,data_loss_total,"
                   "error_stats_total,systrace_parse_failures,oplus_counters_without_value\n")
@@ -551,6 +575,8 @@ class SuccessfulCaptureTest(unittest.TestCase):
                 return self.result()
 
             def shell(self, script: str, *, check: bool = True):
+                if script == "toybox timeout -s KILL 3 perfetto --version":
+                    return self.result(stdout="Perfetto v54.0 (N/A)")
                 if script == "toybox timeout -s KILL 3 perfetto --help":
                     return self.result(returncode=1, stdout="--txt -c CONFIG -o TRACE" +
                                        (" --notify-fd FD" if self.notify_supported else ""))
@@ -618,7 +644,7 @@ class SuccessfulCaptureTest(unittest.TestCase):
                         (ROOT / "tests" / "fixtures" / "perfetto-events.jsonl").read_bytes()
                     )
                 elif source.endswith(".pftrace"):
-                    destination.write_bytes(b"system-trace")
+                    destination.write_bytes(b"\x0a\x02\x40\x01")
                 else:
                     destination.write_text("mock log\n", encoding="utf-8")
 
@@ -741,6 +767,7 @@ class SuccessfulCaptureTest(unittest.TestCase):
             self.assertEqual(MODULE.json.loads(custom_manifest.read_text())["status"], "success")
             self.assertEqual(custom.read_text(encoding="utf-8"), custom_source)
             self.assertIn("duration_ms: 66000", (args.out / "perfetto-config.pbtxt").read_text())
+            self.assertIn("write_flush_mode: WRITE_FLUSH_ENABLED", (args.out / "perfetto-config.pbtxt").read_text())
 
             FakeAdb.ready_status = 1
             FakeAdb.readiness_delay = 0
@@ -850,6 +877,8 @@ class OplusSchedAssistTest(unittest.TestCase):
                     if match:
                         self.node_value = match.group(1)
                         return self.result()
+                if script == "toybox timeout -s KILL 3 perfetto --version":
+                    return self.result(stdout="Perfetto v53.0")
                 if script == "toybox timeout -s KILL 3 perfetto --help":
                     return self.result(returncode=1, stdout="--txt -c CONFIG -o TRACE --notify-fd FD")
                 values = {
@@ -896,7 +925,7 @@ class OplusSchedAssistTest(unittest.TestCase):
                         (ROOT / "tests" / "fixtures" / "perfetto-events.jsonl").read_bytes()
                     )
                 elif source.endswith(".pftrace"):
-                    destination.write_bytes(b"system-trace")
+                    destination.write_bytes(b"\x0a\x02\x40\x01")
                 else:
                     destination.write_text("mock log\n", encoding="utf-8")
 
