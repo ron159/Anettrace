@@ -18,6 +18,7 @@
 #include "analysis.h"
 #include "dropreason.h"
 #include "perfetto_export.h"
+#include "perfetto_order.h"
 #include "perfetto_trim.h"
 #include "tcpdump.h"
 #include "rx_context.h"
@@ -44,6 +45,10 @@ static char native_file_buffer[256 * 1024];
 static pthread_mutex_t export_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t rx_context_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct rx_context rx_context;
+/* Owned by the exporter worker (or the synchronous JSONL poller). Close
+ * runs after the worker has joined and flushes the remaining samples. */
+static struct perfetto_order sample_order;
+static void perfetto_export_ordered(const void *data, int cpu, u32 size);
 static void perfetto_export_event_now(const void *data, int cpu, u32 size);
 static u64 export_salt;
 static u64 exported_events;
@@ -3905,11 +3910,16 @@ static void handle_network_syscall(const network_syscall_event_t *call)
 
 void perfetto_export_event(const void *data, int cpu, u32 size)
 {
+	if ((!export_file && !native_file) || !data)
+		return;
+	perfetto_order_push(&sample_order, data, cpu, size, perfetto_export_ordered);
+}
+
+static void perfetto_export_ordered(const void *data, int cpu, u32 size)
+{
 	const detail_event_t *detail = data;
 	trace_t *trace;
 
-	if ((!export_file && !native_file) || !data)
-		return;
 	if (size >= sizeof(*detail) && detail->meta == FUNC_TYPE_FUNC &&
 	    (detail->owner_pending || detail->owner_evidence == 1)) {
 		trace = get_trace(detail->func);
@@ -4199,6 +4209,8 @@ void perfetto_export_tick(void)
 	if (capture_end_ns && now > capture_end_ns)
 		now = capture_end_ns;
 	pthread_mutex_unlock(&export_lock);
+	if (now > PERFETTO_ORDER_NS)
+		perfetto_order_drain(&sample_order, now - PERFETTO_ORDER_NS, perfetto_export_ordered);
 	pthread_mutex_lock(&rx_context_lock);
 	if (now)
 		rx_context_expire(&rx_context, now);
@@ -4229,6 +4241,7 @@ void perfetto_export_close(u64 event_count)
 		return;
 	if (!end_ts && !clock_gettime(CLOCK_MONOTONIC, &monotonic))
 		end_ts = timespec_to_ns(&monotonic);
+	perfetto_order_drain(&sample_order, UINT64_MAX, perfetto_export_ordered);
 	pthread_mutex_lock(&rx_context_lock);
 	rx_context_finish(&rx_context);
 	pthread_mutex_unlock(&rx_context_lock);
