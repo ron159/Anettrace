@@ -267,6 +267,8 @@ static int write_without_top_level_duration(int fd, const char *text,
 int perfetto_config_write_custom(int output_fd, const char *input_path,
 				 uint32_t duration_s, bool ring_buffer)
 {
+	/* Custom traces can have much smaller central buffers than our presets. */
+	static const char write_period[] = "file_write_period_ms: 250\n";
 	char duration_line[64];
 	char *text = NULL;
 	bool add_write = true, add_period = true;
@@ -294,7 +296,7 @@ int perfetto_config_write_custom(int output_fd, const char *input_path,
 	if (add_write)
 		err = write_all(output_fd, PERFETTO_WRITE_INTO_FILE, strlen(PERFETTO_WRITE_INTO_FILE));
 	if (!err && add_period)
-		err = write_all(output_fd, PERFETTO_WRITE_PERIOD, strlen(PERFETTO_WRITE_PERIOD));
+		err = write_all(output_fd, write_period, sizeof(write_period) - 1);
 	if (err || ring_buffer)
 		goto out;
 	length = snprintf(duration_line, sizeof(duration_line),

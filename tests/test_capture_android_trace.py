@@ -35,16 +35,16 @@ duration_ms: 90000
         self.assertNotIn("0x20", bounded)
         self.assertNotIn("90000", bounded)
         self.assertTrue(bounded.endswith("duration_ms: 66000\n"))
-        self.assertIn(MODULE.PERFETTO_STREAMING, bounded)
+        self.assertIn("write_into_file: true\nfile_write_period_ms: 250\n", bounded)
         for invalid in ("", "duration_ms: nope", "duration_ms: 1.5"):
             with self.subTest(invalid=invalid), self.assertRaises(MODULE.CaptureError):
                 MODULE.bound_perfetto_config(invalid, 66)
 
     def test_custom_file_policy_ignores_comments_and_nested_fields(self) -> None:
         source = '# write_into_file: false\ndata_sources { config { name: "file_write_period_ms" } }'
-        self.assertIn(MODULE.PERFETTO_STREAMING, MODULE.bound_perfetto_config(source, 10))
+        self.assertIn("write_into_file: true\nfile_write_period_ms: 250\n", MODULE.bound_perfetto_config(source, 10))
         for policy in ("write_into_file: false", "write_into_file: true\nfile_write_period_ms: 250",
-                       "file_write_period_ms: 250\nwrite_into_file: true",
+                       "file_write_period_ms: 900\nwrite_into_file: true",
                        'output_path: "custom"'):
             with self.subTest(policy=policy):
                 self.assertEqual(MODULE.bound_perfetto_config(policy, 10),
@@ -54,7 +54,7 @@ duration_ms: 90000
                          limits + "\nwrite_into_file: true\nduration_ms: 10000\n")
         enabled = "write_into_file: /* stream */ true"
         self.assertEqual(MODULE.bound_perfetto_config(enabled, 10),
-                         enabled + "\nfile_write_period_ms: 1000\nduration_ms: 10000\n")
+                         enabled + "\nfile_write_period_ms: 250\nduration_ms: 10000\n")
 
     def test_oplus_profile_extends_ui_with_ftrace_print(self) -> None:
         config = MODULE.render_perfetto_config("oplus", 15)

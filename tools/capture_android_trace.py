@@ -50,8 +50,7 @@ OPLUS_SCHED_ASSIST_DEBUG_PATH = "/proc/oplus_scheduler/sched_assist/debug_enable
 ANETTRACE_READY_MARKER = "begin trace..."
 ANETTRACE_STARTUP_TIMEOUT_S = 30.0
 PERFETTO_WRITE = "write_into_file: true\n"
-PERFETTO_PERIOD = "file_write_period_ms: 1000\n"
-PERFETTO_STREAMING = PERFETTO_WRITE + PERFETTO_PERIOD
+PERFETTO_STREAMING = PERFETTO_WRITE + "file_write_period_ms: 1000\n"
 
 UI_ATRACE_CATEGORIES = (
     "aidl",
@@ -157,7 +156,8 @@ def bound_perfetto_config(source: str, duration_s: int) -> str:
     depth = 0
     cursor = 0
     parts: list[str] = []
-    write, period = PERFETTO_WRITE, PERFETTO_PERIOD
+    # Small custom buffers need more frequent draining than the built-in profiles.
+    write, period = PERFETTO_WRITE, "file_write_period_ms: 250\n"
     index = 0
     while index < len(tokens):
         token = tokens[index][0]

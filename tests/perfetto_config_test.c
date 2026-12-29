@@ -79,7 +79,7 @@ static void test_finite_capture_owns_top_level_duration(void)
 
 	CHECK(strstr(output, "duration_ms: 1234") == NULL);
 	CHECK(strstr(output, "duration_ms: 11000") != NULL);
-	CHECK(strstr(output, PERFETTO_FILE_STREAMING) != NULL);
+	CHECK(strstr(output, "write_into_file: true\nfile_write_period_ms: 250\n") != NULL);
 	CHECK(strstr(output, "duration_ms: 55") != NULL);
 	CHECK(strstr(output, "duration_ms: 66") != NULL);
 	CHECK(strstr(output, "# duration_ms: 9999") != NULL);
@@ -105,7 +105,7 @@ static void test_ring_capture_removes_fixed_duration(void)
 	char *output = render("buffers: {}\nduration_ms: 60000\n", 30, true);
 
 	CHECK(strstr(output, "duration_ms") == NULL);
-	CHECK(strstr(output, PERFETTO_FILE_STREAMING) != NULL);
+	CHECK(strstr(output, "write_into_file: true\nfile_write_period_ms: 250\n") != NULL);
 	CHECK(strstr(output, "buffers: {}") != NULL);
 	free(output);
 }
@@ -116,7 +116,7 @@ static void test_custom_file_settings(void)
 			      "data_sources { config { name: 'file_write_period_ms' } }\n"
 			      "buffers: [{ size_kb: 4096 }]\n", 120, false);
 
-	CHECK(strstr(output, PERFETTO_FILE_STREAMING) != NULL);
+	CHECK(strstr(output, "write_into_file: true\nfile_write_period_ms: 250\n") != NULL);
 	free(output);
 	output = render("buffers {} write_into_file: false", 120, false);
 	CHECK(!strcmp(output, "buffers {} write_into_file: false\nduration_ms: 121000\n"));
@@ -126,10 +126,10 @@ static void test_custom_file_settings(void)
 		      "duration_ms: 121000\n"));
 	free(output);
 	output = render("write_into_file: /* stream */ true\n", 30, true);
-	CHECK(!strcmp(output, "write_into_file: /* stream */ true\nfile_write_period_ms: 1000\n"));
+	CHECK(!strcmp(output, "write_into_file: /* stream */ true\nfile_write_period_ms: 250\n"));
 	free(output);
-	output = render("file_write_period_ms: 250\nwrite_into_file: true\n", 30, true);
-	CHECK(!strcmp(output, "file_write_period_ms: 250\nwrite_into_file: true\n"));
+	output = render("file_write_period_ms: 900\nwrite_into_file: true\n", 30, true);
+	CHECK(!strcmp(output, "file_write_period_ms: 900\nwrite_into_file: true\n"));
 	free(output);
 	output = render("max_file_size_bytes: 2000000\nfile_write_period_ms: 250", 30, true);
 	CHECK(!strcmp(output, "max_file_size_bytes: 2000000\nfile_write_period_ms: 250\n"
