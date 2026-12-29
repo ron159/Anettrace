@@ -1793,6 +1793,7 @@ int trace_poll()
 	struct perf_buffer *pb;
 	struct timespec now;
 	int err, map_fd;
+	int poll_ms = trace_ctx.args.perfetto_events ? 500 : 1000;
 	size_t pages = trace_perf_buffer_pages();
 	size_t queue_bytes = trace_capture_queue_bytes();
 
@@ -1859,7 +1860,7 @@ int trace_poll()
 	trace_startup_mark("ready");
 	startup_wait_sample = log_level >= 2;
 	pr_info("begin trace...\n");
-	while ((err = perf_buffer__poll(pb, trace_ctx.args.traffic_ui ? 100 : 1000)) >= 0) {
+	while ((err = perf_buffer__poll(pb, trace_ctx.args.traffic_ui ? 100 : poll_ms)) >= 0) {
 		if (capture_async)
 			capture_queue_tick();
 		else

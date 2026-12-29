@@ -69,6 +69,11 @@ struct capture_state {
 
 static struct capture_state capture;
 
+/* The tracepoint only fires on changes. Sample quiet CPUs as well. */
+#define CPU_FREQ_POLL \
+	"data_sources: { config { name: \"linux.sys_stats\" target_buffer: 1 " \
+	"sys_stats_config { cpufreq_period_ms: 500 } } }\n"
+
 static const char sched_perfetto_config[] =
 	"buffers: { size_kb: 32768 fill_policy: RING_BUFFER }\n"
 	"buffers: { size_kb: 2048 fill_policy: RING_BUFFER }\n"
@@ -80,11 +85,13 @@ static const char sched_perfetto_config[] =
 	"ftrace_events: \"sched/sched_process_exec\"\n"
 	"ftrace_events: \"sched/sched_process_exit\"\n"
 	"ftrace_events: \"power/suspend_resume\"\n"
+	"ftrace_events: \"power/cpu_frequency\"\n"
 	"%s"
 	"} } }\n"
 	"data_sources: { config { name: \"linux.process_stats\" target_buffer: 1 "
 	"process_stats_config { scan_all_processes_on_start: true "
 	"proc_stats_poll_ms: 1000 } } }\n"
+	CPU_FREQ_POLL
 	"%s"
 	"%s";
 
@@ -119,10 +126,12 @@ static const char ui_perfetto_config[] =
 	"ftrace_events: \"task/task_newtask\"\n"
 	"ftrace_events: \"task/task_rename\"\n"
 	"ftrace_events: \"power/suspend_resume\"\n"
+	"ftrace_events: \"power/cpu_frequency\"\n"
 	"%s"
 	"buffer_size_kb: 16384\n"
 	"drain_period_ms: 500\n"
 	"} } }\n"
+	CPU_FREQ_POLL
 	"data_sources: { config { name: "
 	"\"android.surfaceflinger.frametimeline\" target_buffer: 2 } }\n"
 	"%s"
@@ -166,11 +175,13 @@ static const char oplus_perfetto_config[] =
 	"ftrace_events: \"task/task_newtask\"\n"
 	"ftrace_events: \"task/task_rename\"\n"
 	"ftrace_events: \"power/suspend_resume\"\n"
+	"ftrace_events: \"power/cpu_frequency\"\n"
 	"ftrace_events: \"ftrace/print\"\n"
 	"%s"
 	"buffer_size_kb: 24576\n"
 	"drain_period_ms: 500\n"
 	"} } }\n"
+	CPU_FREQ_POLL
 	"data_sources: { config { name: "
 	"\"android.surfaceflinger.frametimeline\" target_buffer: 2 } }\n"
 	"%s"
@@ -242,6 +253,7 @@ static const char full_perfetto_config[] =
 	"} } }\n"
 	"data_sources: { config { name: \"linux.sys_stats\" target_buffer: 1 "
 	"sys_stats_config {\n"
+	"cpufreq_period_ms: 500\n"
 	"meminfo_period_ms: 1000\n"
 	"meminfo_counters: MEMINFO_MEM_TOTAL\n"
 	"meminfo_counters: MEMINFO_MEM_FREE\n"

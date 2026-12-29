@@ -130,11 +130,31 @@ static void write_clock_snapshot(void) {
 }
 static void write_clock_snapshot_if_due(void) {}
 '''
+        freq = r'''
+#define CPU_FREQ_INTERVAL_NS 500000000ULL
+static long cpu_freq_count = 3;
+static u64 last_cpu_freq_ns;
+static bool cpu_freq_warned;
+static FILE *mock_cpufreq(const char *path, const char *mode) {
+    if (strstr(path, "/cpu1/")) return NULL;
+    FILE *file = tmpfile();
+    assert(file);
+    fputs(strstr(path, "/cpu0/") ? "500000\n" : "1200000\n", file);
+    rewind(file);
+    return file;
+}
+#define fopen mock_cpufreq
+''' + function(source, "sample_cpu_frequency") + "\n#undef fopen\n"
         body = r'''
 int main(int argc, char **argv) {
     assert(argc==4);
     native_file=fopen(argv[1],"wb"); export_file=fopen(argv[2],"w");
     assert(native_file && export_file);
+    if (!strcmp(argv[3],"frequency")) {
+        sample_cpu_frequency(1000000000ULL);
+        sample_cpu_frequency(1499999999ULL);
+        sample_cpu_frequency(1500000000ULL);
+    }
     trace_ctx.args.trace_tags=strstr(argv[3],"tags") != NULL;
     if (!strcmp(argv[3],"healthy"))
         for (unsigned i=0; i<ARRAY_SIZE(selected); i++)
@@ -170,7 +190,7 @@ int main(int argc, char **argv) {
         cfile = cls.base / "probe_status.c"
         cls.binary = cls.base / "probe_status"
         cfile.write_text(prelude + structures + state + protos + queue + global_track +
-                         event_helpers + status + clock_stub +
+                         event_helpers + status + clock_stub + freq +
                          function(source, "perfetto_export_lost") +
                          function(source, "perfetto_export_queue_lost") +
                          function(source, "perfetto_export_close") + body)
@@ -220,6 +240,12 @@ int main(int argc, char **argv) {
                              tuple(record[field] for field in FIELDS))
             self.assertEqual((args["status"], args["reason"], args["coverage"]),
                              ("unavailable", "ambiguous_symbol", "degraded"))
+
+    def test_offline_cpu_does_not_shift_other_cores_or_drop_the_snapshot(self):
+        records, _ = self.run_case("frequency")
+        samples = [r for r in records if r["type"] == "cpu_frequency"]
+        self.assertEqual([r["ts_ns"] for r in samples], [1_000_000_000, 1_500_000_000])
+        self.assertEqual([r["cpufreq_khz"] for r in samples], [[500000, 0, 1200000]] * 2)
 
     def test_kernel_and_queue_loss_are_counted_once_and_queue_is_identified(self):
         records, trace = self.run_case("loss")

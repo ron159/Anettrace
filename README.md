@@ -91,6 +91,7 @@ adb shell /data/local/tmp/anettrace --capture-trace --system-trace-only \
 
 ## 必要说明
 
+- 所有内置系统配置均采集 CPU 变频事件和每核频率快照。仅系统、联合及滚动抓包均可查看 `cpufreq` 轨道。独立 JSONL 和主机 `none` 通过 sysfs 采样，详见[采集配置与限制](docs/capture-buffers.md)。
 - 网络追踪需要 root、BPF 加载/挂载权限及目标内核支持；默认 CO-RE 构建需要 `/sys/kernel/btf/vmlinux`。用 `anettrace -t '?'` 查看可用追踪点。
 - `--tid`（兼容旧 `--pid`）按精确线程过滤；主机采集工具的 `--package` 可解析应用 UID。
 - 默认网络展示为精简模式；`--trace-tags` 为极简模式，`--trace-detail` 展开可用探针。`--trace-profile`（主机脚本 `--profile`）选择系统数据源，默认为 `oplus`（基于 `ui` 增加 `ftrace_print`/`ftrace/print`，并自动开关 OPPO/ColorOS `/proc/oplus_scheduler/sched_assist/debug_enabled` 以采集进程 `9999` UX 状态；节点不存在或无权限时优雅降级继续抓取），亦支持 `ui`、`sched`、`full`；`--detail` 增加字段。

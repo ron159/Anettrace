@@ -27,6 +27,7 @@
 
 #define PERFETTO_SCHEMA "anettrace.perfetto.v1"
 #define CLOCK_SNAPSHOT_INTERVAL_NS (5ULL * 1000 * 1000 * 1000)
+#define CPU_FREQ_INTERVAL_NS 500000000ULL
 #define UDP_FLOW_IDLE_NS (30ULL * 1000 * 1000 * 1000)
 #define NATIVE_PACKET_SEQUENCE_ID 0xa11e7001U
 #define NATIVE_RING_MAX_BYTES (64ULL * 1024 * 1024)
@@ -49,6 +50,9 @@ static u64 lost_events;
 static u64 queue_lost_events;
 static u64 capture_end_ns;
 static u64 last_clock_snapshot_ns;
+static u64 last_cpu_freq_ns;
+static long cpu_freq_count;
+static bool cpu_freq_warned;
 static bool native_sequence_started;
 static bool native_failed;
 
@@ -2972,6 +2976,52 @@ static void write_clock_snapshot(void)
 	last_clock_snapshot_ns = monotonic_ns;
 }
 
+/* A standalone JSONL capture has no system Perfetto producer. Keep the
+ * sysfs samples separate from packet events, including on quiet links. */
+static void sample_cpu_frequency(u64 now)
+{
+	char path[128];
+	unsigned int *khz;
+	bool any = false;
+	long cpu;
+
+	if (!export_file || !cpu_freq_count || !now ||
+	    (last_cpu_freq_ns && now < last_cpu_freq_ns + CPU_FREQ_INTERVAL_NS))
+		return;
+	last_cpu_freq_ns = now;
+	khz = calloc(cpu_freq_count, sizeof(*khz));
+	if (!khz) {
+		native_failed = true;
+		return;
+	}
+	for (cpu = 0; cpu < cpu_freq_count; cpu++) {
+		FILE *file;
+
+		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%ld/cpufreq/scaling_cur_freq", cpu);
+		file = fopen(path, "re");
+		if (file && fscanf(file, "%u", &khz[cpu]) == 1 && khz[cpu]) {
+			any = true;
+		} else {
+			/* Same convention as Perfetto's SysStats. Never shift CPU IDs
+			 * or throw away the samples of the other cores. */
+			khz[cpu] = 0;
+			if (!cpu_freq_warned)
+				pr_warn("CPU frequency unavailable at %s, zero denotes an unavailable sample\n", path);
+			cpu_freq_warned = true;
+		}
+		if (file)
+			fclose(file);
+	}
+	if (any) {
+		fprintf(export_file, "{\"schema\":\"%s\",\"type\":\"cpu_frequency\","
+			"\"ts_ns\":%llu,\"cpufreq_khz\":[", PERFETTO_SCHEMA, now);
+		for (cpu = 0; cpu < cpu_freq_count; cpu++)
+			fprintf(export_file, "%s%u", cpu ? "," : "", khz[cpu]);
+		fputs("]}\n", export_file);
+	}
+	free(khz);
+}
+
 static void write_clock_snapshot_if_due(void)
 {
 	struct timespec monotonic;
@@ -2998,6 +3048,9 @@ static void export_state_start(void)
 	queue_lost_events = 0;
 	capture_end_ns = 0;
 	last_clock_snapshot_ns = 0;
+	last_cpu_freq_ns = 0;
+	cpu_freq_count = 0;
+	cpu_freq_warned = false;
 	native_sequence_started = false;
 	native_failed = false;
 	native_packet_overview_reset();
@@ -3055,6 +3108,14 @@ int perfetto_export_open(const char *path)
 	}
 	setvbuf(export_file, NULL, _IOLBF, 0);
 	write_clock_snapshot();
+	if (!getenv("ANETTRACE_SYSTEM_CPU_FREQ")) {
+		cpu_freq_count = sysconf(_SC_NPROCESSORS_CONF);
+		if (cpu_freq_count <= 0) {
+			pr_warn("CPU frequency sampling unavailable for %ld CPUs\n", cpu_freq_count);
+			cpu_freq_count = 0;
+		}
+		sample_cpu_frequency(last_clock_snapshot_ns);
+	}
 	return 0;
 }
 
@@ -4072,6 +4133,7 @@ void perfetto_export_tick(void)
 	if (export_file || native_file)
 		write_clock_snapshot_if_due();
 	if (now) {
+		sample_cpu_frequency(now);
 		native_packet_overview_flush(now, false);
 		for (i = 0; i < flow_count; i++)
 			if (flows[i].active &&

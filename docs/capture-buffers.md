@@ -7,7 +7,23 @@ perf 环形缓冲区中写入事件，用户态消费不足时缓冲区会满。
 
 从 v0.10.0 起，设备端 `oplus`、`ui`、`sched`、`full` 和主机端所有系统配置均每秒将 Perfetto 数据写入文件。
 联合采集和 `--system-trace-only` 共用这套策略。系统缓冲容量只用于吸收短时积压。所有内置配置都将进程统计与高频 ftrace 事件分开缓冲。
-`--trace-tags`、`--trace-detail` 和 `--socket-overview` 不改变系统写盘策略。主机 `none` 只采集网络。
+`--trace-tags`、`--trace-detail` 和 `--socket-overview` 不改变系统写盘策略。主机 `none` 不启动系统 Perfetto 会话。
+
+### CPU 频点
+
+所有内置系统配置都订阅 `power/cpu_frequency`，并通过 `linux.sys_stats` 每 500 毫秒采样一次各核频率，让长时间没有变频的核心也有记录。联合、仅系统和滚动采集共用这些设置。自定义配置会在已有的 `ftrace_config` 中补上变频事件，未指定 `cpufreq_period_ms` 时补上采样。显式设置的采样周期保持不变。
+
+独立 `--perfetto-events` 和主机 `--profile none` 从各核的 `scaling_cur_freq` 读取快照，目标间隔为 500 毫秒。使用随版本发布的转换工具将 JSONL 中的 `cpu_frequency` 记录转为标准 `cpufreq` 轨道。采样无法还原两次读数间的全部变化，需要逐次变频事件时请启用系统采集。离线或不可读取的核心以 0 标记，全部不可读时独立导出会提示警告并跳过该次快照。
+
+在 Perfetto 中可按核核对采样数和频率范围。下列数值的单位为 kHz。
+
+```sql
+SELECT t.cpu, count(*) AS samples, min(c.value) AS min_khz, max(c.value) AS max_khz
+FROM counter c JOIN cpu_counter_track t ON t.id = c.track_id
+WHERE t.name = 'cpufreq' AND c.value > 0 GROUP BY t.cpu ORDER BY t.cpu;
+```
+
+### 写盘及窗口设置
 
 - 定时采集需要为原始文件和合并结果同时留出空间。例如系统数据每秒 15 MiB 时，120 秒约产生 1.76 GiB，合并时应预留至少两份空间，另计网络数据和余量。
 - `--ring-buffer --duration N` 持续采集至中断，保存最近 N 秒的事件及解释它们所需的时钟、配置和进程表。系统事件使用两个交替复用的临时文件，停止时按时间戳裁剪。为保留中途启动的进程和线程归属，进程表及其更新单独保留，元数据大小随采集期间的更新量增长。网络窗口在 64 MiB 内存不足时也会暂存到磁盘。临时文件与输出位于同一文件系统，空间需求还取决于窗口长度和事件速率。

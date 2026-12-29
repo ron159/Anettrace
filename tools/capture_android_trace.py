@@ -51,6 +51,15 @@ ANETTRACE_READY_MARKER = "begin trace..."
 ANETTRACE_STARTUP_TIMEOUT_S = 30.0
 PERFETTO_WRITE = "write_into_file: true\n"
 PERFETTO_STREAMING = PERFETTO_WRITE + "file_write_period_ms: 1000\n"
+# Pair transition events with samples for CPUs that stay at one frequency.
+CPU_FREQ_POLL = """data_sources: {
+  config {
+    name: "linux.sys_stats"
+    target_buffer: 1
+    sys_stats_config { cpufreq_period_ms: 500 }
+  }
+}
+"""
 
 UI_ATRACE_CATEGORIES = (
     "aidl",
@@ -115,12 +124,12 @@ SCHED_EVENTS = (
     "task/task_newtask",
     "task/task_rename",
     "power/suspend_resume",
+    "power/cpu_frequency",
 )
 
 OPLUS_EVENTS = SCHED_EVENTS + ("ftrace/print",)
 
 FULL_EVENTS = SCHED_EVENTS + (
-    "power/cpu_frequency",
     "power/cpu_frequency_limits",
     "power/cpu_idle",
     "power/gpu_frequency",
@@ -154,6 +163,8 @@ def bound_perfetto_config(source: str, duration_s: int, *, flush_on_write: bool 
         source, re.DOTALL,
     ) if not match[0].startswith(("//", "/*", "#"))]
     depth = 0
+    ftrace_depth = sys_stats_depth = 0
+    sources = has_freq = has_poll = False
     cursor = 0
     parts: list[str] = []
     # Small custom buffers need more frequent draining than the built-in profiles.
@@ -165,7 +176,31 @@ def bound_perfetto_config(source: str, duration_s: int, *, flush_on_write: bool 
         if token in ("{", "<", "["):
             depth += 1
         elif token in ("}", ">", "]"):
+            extra = ""
+            if depth and depth == ftrace_depth:
+                if not has_freq:
+                    extra = 'ftrace_events: "power/cpu_frequency"'
+                has_freq = True
+                ftrace_depth = 0
+            elif depth and depth == sys_stats_depth:
+                if not has_poll:
+                    extra = "cpufreq_period_ms: 500"
+                has_poll = True
+                sys_stats_depth = 0
+            if extra:
+                parts.extend((source[cursor:tokens[index].start()], f"\n{extra}\n"))
+                cursor = tokens[index].start()
             depth -= 1
+        elif depth and token == "ftrace_config":
+            ftrace_depth = depth + 1
+        elif depth and token == "sys_stats_config":
+            sys_stats_depth = depth + 1
+        elif ftrace_depth and token[0] in "'\"" and token[1:-1] in ("power/cpu_frequency", "cpu_frequency"):
+            has_freq = True
+        elif sys_stats_depth and token == "cpufreq_period_ms":
+            has_poll = True
+        elif depth == 0 and token == "data_sources":
+            sources = True
         elif depth == 0 and token == "output_path":
             write = period = flush = ""
         elif depth == 0 and token == "write_into_file":
@@ -188,6 +223,10 @@ def bound_perfetto_config(source: str, duration_s: int, *, flush_on_write: bool 
                 cursor = tokens[index].end()
         index += 1
     parts.append(source[cursor:])
+    if sources and not has_poll:
+        # The only buffer in a custom config may be buffer 0.
+        parts.append('\ndata_sources { config { name: "linux.sys_stats" '
+                     'sys_stats_config { cpufreq_period_ms: 500 } } }\n')
     return "".join(parts).rstrip() + f"\n{write}{period}{flush}duration_ms: {duration_s * 1000}\n"
 
 
@@ -244,7 +283,7 @@ data_sources: {{
     target_buffer: 2
   }}
 }}
-{recording}"""
+{CPU_FREQ_POLL}{recording}"""
 
     if profile == "sched":
         return f"""buffers: {{
@@ -272,12 +311,12 @@ data_sources: {{
     }}
   }}
 }}
-{recording}"""
+{CPU_FREQ_POLL}{recording}"""
 
     buffer_kb = 512000 if profile == "light" else 200600 if profile == "full" else 153600
     categories = ATRACE_CATEGORIES
     events = FULL_EVENTS if profile in {"full", "long"} else SCHED_EVENTS
-    extra_sources = ""
+    extra_sources = CPU_FREQ_POLL
     if profile in {"full", "long"}:
         extra_sources = """
 data_sources: {
@@ -291,6 +330,7 @@ data_sources: {
     name: "linux.sys_stats"
     target_buffer: 1
     sys_stats_config {
+      cpufreq_period_ms: 500
       meminfo_period_ms: 1000
       meminfo_counters: MEMINFO_MEM_TOTAL
       meminfo_counters: MEMINFO_MEM_FREE
@@ -1276,6 +1316,9 @@ def capture(args: argparse.Namespace) -> Path:
         anettrace_command = " ".join(
             shlex.quote(part) for part in anettrace_parts
         )
+        if args.profile != "none":
+            # The system trace already supplies the frequency tracks.
+            anettrace_command = "env ANETTRACE_SYSTEM_CPU_FREQ=1 " + anettrace_command
         if args.max_device_file_mib:
             file_blocks = args.max_device_file_mib * 2048
             anettrace_command = (

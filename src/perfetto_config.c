@@ -151,15 +151,17 @@ static bool field_is(const char *name, size_t length, const char *expected)
 	return length == strlen(expected) && !memcmp(name, expected, length);
 }
 
-static int write_without_top_level_duration(int fd, const char *text,
-					    size_t size, bool *add_write, bool *add_period,
-					    bool *add_flush)
+static int write_custom_fields(int fd, const char *text, size_t size,
+			       bool *add_write, bool *add_period, bool *add_flush)
 {
 	enum scan_state state = SCAN_NORMAL;
 	char quote = '\0';
 	size_t cursor = 0, index = 0;
 	unsigned int depth = 0;
+	unsigned int ftrace_depth = 0, sys_stats_depth = 0;
 	bool escaped = false, read_write_value = false;
+	bool sources = false, has_freq = false, has_poll = false;
+	size_t string_start = 0;
 	int err;
 
 	while (index < size) {
@@ -170,8 +172,13 @@ static int write_without_top_level_duration(int fd, const char *text,
 				escaped = false;
 			else if (character == '\\')
 				escaped = true;
-			else if (character == quote)
+			else if (character == quote) {
+				if (ftrace_depth &&
+				    (field_is(text + string_start, index - string_start, "power/cpu_frequency") ||
+				     field_is(text + string_start, index - string_start, "cpu_frequency")))
+					has_freq = true;
 				state = SCAN_NORMAL;
+			}
 			index++;
 			continue;
 		}
@@ -195,6 +202,7 @@ static int write_without_top_level_duration(int fd, const char *text,
 		if (character == '"' || character == '\'') {
 			state = SCAN_STRING;
 			quote = character;
+			string_start = index + 1;
 			index++;
 			continue;
 		}
@@ -227,12 +235,35 @@ static int write_without_top_level_duration(int fd, const char *text,
 			continue;
 		}
 		if (character == '}' || character == '>' || character == ']') {
+			/* Extend existing sources in place, including angle-bracket
+			 * textproto. Keep a caller's explicit polling interval. */
+			const char *extra = NULL;
+
+			if (depth && depth == ftrace_depth) {
+				if (!has_freq)
+					extra = "\nftrace_events: \"power/cpu_frequency\"\n";
+				has_freq = true;
+				ftrace_depth = 0;
+			} else if (depth && depth == sys_stats_depth) {
+				if (!has_poll)
+					extra = "\ncpufreq_period_ms: 500\n";
+				has_poll = true;
+				sys_stats_depth = 0;
+			}
+			if (extra) {
+				err = write_all(fd, text + cursor, index - cursor);
+				if (!err)
+					err = write_all(fd, extra, strlen(extra));
+				if (err)
+					return err;
+				cursor = index;
+			}
 			if (depth)
 				depth--;
 			index++;
 			continue;
 		}
-		if (!depth && identifier_start(character)) {
+		if (identifier_start(character)) {
 			size_t identifier_end = index + 1;
 			size_t field_end, length;
 
@@ -240,6 +271,18 @@ static int write_without_top_level_duration(int fd, const char *text,
 			       identifier_character(text[identifier_end]))
 				identifier_end++;
 			length = identifier_end - index;
+			if (depth) {
+				if (field_is(text + index, length, "ftrace_config"))
+					ftrace_depth = depth + 1;
+				else if (field_is(text + index, length, "sys_stats_config"))
+					sys_stats_depth = depth + 1;
+				else if (sys_stats_depth && field_is(text + index, length, "cpufreq_period_ms"))
+					has_poll = true;
+				index = identifier_end;
+				continue;
+			}
+			if (field_is(text + index, length, "data_sources"))
+				sources = true;
 			if (field_is(text + index, length, "write_into_file")) {
 				*add_write = false;
 				read_write_value = true;
@@ -266,7 +309,15 @@ static int write_without_top_level_duration(int fd, const char *text,
 		}
 		index++;
 	}
-	return write_all(fd, text + cursor, size - cursor);
+	err = write_all(fd, text + cursor, size - cursor);
+	if (!err && sources && !has_poll) {
+		/* Custom configs may only have buffer 0. */
+		static const char poll[] = "\ndata_sources { config { name: \"linux.sys_stats\" "
+			"sys_stats_config { cpufreq_period_ms: 500 } } }\n";
+
+		err = write_all(fd, poll, sizeof(poll) - 1);
+	}
+	return err;
 }
 
 int perfetto_config_write_custom(int output_fd, const char *input_path,
@@ -290,8 +341,7 @@ int perfetto_config_write_custom(int output_fd, const char *input_path,
 		free(text);
 		return -ENODATA;
 	}
-	err = write_without_top_level_duration(output_fd, text, size, &add_write,
-					       &add_period, &flush_on_write);
+	err = write_custom_fields(output_fd, text, size, &add_write, &add_period, &flush_on_write);
 	if (err)
 		goto out;
 	if (text[size - 1] != '\n') {

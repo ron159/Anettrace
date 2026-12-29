@@ -23,6 +23,23 @@ SPEC.loader.exec_module(MODULE)
 
 
 class PerfettoProfileTest(unittest.TestCase):
+    def test_custom_profiles_add_frequency_without_duplicate_sources(self) -> None:
+        source = '''buffers { size_kb: 8192 }
+data_sources { config { name: "linux.ftrace" ftrace_config: <
+  # ftrace_events: "power/cpu_frequency"
+  ftrace_events: "sched/sched_switch"
+> } }'''
+        config = MODULE.bound_perfetto_config(source, 20)
+        self.assertIn('\nftrace_events: "power/cpu_frequency"\n>', config)
+        self.assertEqual(config.count("cpufreq_period_ms: 500"), 1)
+        self.assertNotIn("target_buffer: 1", config)
+        source = config.replace("cpufreq_period_ms: 500", "cpufreq_period_ms: 250")
+        config = MODULE.bound_perfetto_config(source, 30)
+        self.assertEqual(config.count('\nftrace_events: "power/cpu_frequency"'), 1)
+        self.assertEqual(config.count("cpufreq_period_ms"), 1)
+        self.assertIn("cpufreq_period_ms: 250", config)
+        self.assertEqual(config.count('name: "linux.sys_stats"'), 1)
+
     def test_custom_config_replaces_only_top_level_duration(self) -> None:
         source = '''# duration_ms: 1
 duration_ms /* note */ : 0x20;
@@ -116,6 +133,10 @@ duration_ms: 90000
                 self.assertEqual(config.count("clear_period_ms: 5000"), 1)
                 self.assertNotIn("max_file_size_bytes", config)
                 self.assertIn('ftrace_events: "sched/sched_switch"', config)
+                self.assertEqual(config.count('ftrace_events: "power/cpu_frequency"'), 1)
+                self.assertEqual(config.count('name: "linux.sys_stats"'), 1)
+                self.assertRegex(config, r'name: "linux.sys_stats"\s+target_buffer: 1')
+                self.assertEqual(config.count("cpufreq_period_ms: 500"), 1)
                 if profile == "long":
                     self.assertIn("size_kb: 153600", config)
         with self.assertRaises(ValueError):

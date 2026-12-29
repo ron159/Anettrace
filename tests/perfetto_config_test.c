@@ -155,8 +155,33 @@ static void test_custom_file_settings(void)
 	free(output);
 }
 
+static void test_custom_cpu_frequency(void)
+{
+	const char *input = "buffers { size_kb: 8192 }\n"
+		"data_sources { config { name: 'linux.ftrace' ftrace_config: <\n"
+		"# ftrace_events: 'power/cpu_frequency'\n"
+		"ftrace_events: 'sched/sched_switch' > } }\n";
+	char *output = render(input, 30, true);
+	char *again;
+
+	CHECK(strstr(output, "\nftrace_events: \"power/cpu_frequency\"\n>") != NULL);
+	CHECK(strstr(output, "sys_stats_config { cpufreq_period_ms: 500 }") != NULL);
+	CHECK(strstr(output, "target_buffer: 1") == NULL);
+	again = render(output, 30, true);
+	CHECK(!strcmp(output, again));
+	free(again);
+	free(output);
+
+	output = render("data_sources { config { name: 'linux.sys_stats' "
+			"sys_stats_config { cpufreq_period_ms: 250 } } }", 20, false);
+	CHECK(strstr(output, "cpufreq_period_ms: 250") != NULL);
+	CHECK(strstr(output, "cpufreq_period_ms: 500") == NULL);
+	free(output);
+}
+
 int main(void)
 {
+	test_custom_cpu_frequency();
 	test_finite_capture_owns_top_level_duration();
 	test_inline_duration_is_removed();
 	test_ring_capture_removes_fixed_duration();
