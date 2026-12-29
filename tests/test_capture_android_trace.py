@@ -44,6 +44,7 @@ duration_ms: 90000
         source = '# write_into_file: false\ndata_sources { config { name: "file_write_period_ms" } }'
         self.assertIn(MODULE.PERFETTO_STREAMING, MODULE.bound_perfetto_config(source, 10))
         for policy in ("write_into_file: false", "write_into_file: true\nfile_write_period_ms: 250",
+                       "file_write_period_ms: 250\nwrite_into_file: true",
                        'output_path: "custom"'):
             with self.subTest(policy=policy):
                 self.assertEqual(MODULE.bound_perfetto_config(policy, 10),
@@ -51,6 +52,9 @@ duration_ms: 90000
         limits = "max_file_size_bytes: 1024\nfile_write_period_ms: 250"
         self.assertEqual(MODULE.bound_perfetto_config(limits, 10),
                          limits + "\nwrite_into_file: true\nduration_ms: 10000\n")
+        enabled = "write_into_file: /* stream */ true"
+        self.assertEqual(MODULE.bound_perfetto_config(enabled, 10),
+                         enabled + "\nfile_write_period_ms: 1000\nduration_ms: 10000\n")
 
     def test_oplus_profile_extends_ui_with_ftrace_print(self) -> None:
         config = MODULE.render_perfetto_config("oplus", 15)
@@ -95,6 +99,7 @@ duration_ms: 90000
                 self.assertIn("duration_ms: 120000", config)
                 self.assertEqual(config.count("write_into_file: true"), 1)
                 self.assertEqual(config.count("file_write_period_ms: 1000\n"), 1)
+                self.assertEqual(config.count("clear_period_ms: 5000"), 1)
                 self.assertNotIn("max_file_size_bytes", config)
                 self.assertIn('ftrace_events: "sched/sched_switch"', config)
                 if profile == "long":
@@ -238,16 +243,16 @@ class CliContractTest(unittest.TestCase):
 
 class OutputValidationTest(unittest.TestCase):
     def test_raw_capture_rejects_buffer_loss_without_converting_network_events(self) -> None:
-        fields = ("overwritten_bytes,lost_buffer_chunks,lost_ftrace_events,data_loss_total,"
+        fields = ("overwritten_bytes,lost_buffer_chunks,lost_ftrace_events,missing_sched_switch,data_loss_total,"
                   "error_stats_total,systrace_parse_failures,oplus_counters_without_value\n")
         with mock.patch.object(MODULE, "run_command") as run:
             def check(row):
                 run.return_value.stdout = fields + row + "\n"
                 return MODULE.check_raw_system_trace(Path("system"), Path("processor"))
-            self.assertEqual(check("0,0,0,0,2,2,2")["systrace_parse_failures"], 2)
+            self.assertEqual(check("0,0,0,0,0,2,2,2")["systrace_parse_failures"], 2)
             self.assertIn("--full-sort", run.call_args.args[0])
-            for bad in ("1,0,0,0,0,0,0", "0,1,0,0,0,0,0", "0,0,1,0,0,0,0",
-                        "0,0,0,1,0,0,0", "0,0,0,0,2,2,1"):
+            for bad in ("1,0,0,0,0,0,0,0", "0,1,0,0,0,0,0,0", "0,0,1,0,0,0,0,0",
+                        "0,0,0,1,0,0,0,0", "0,0,0,0,1,0,0,0", "0,0,0,0,0,2,2,1"):
                 with self.subTest(bad=bad), self.assertRaises(MODULE.CaptureError):
                     check(bad)
 

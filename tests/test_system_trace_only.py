@@ -113,9 +113,16 @@ if mode == "early-success":
     emit()
     time.sleep(0.4)
     sys.exit(0)
-if mode in ("overwritten", "lost-ftrace", "truncated"):
+if mode in ("overwritten", "lost-ftrace", "bad-page", "overrun", "no-sched", "truncated", "setup-warning"):
+    def stats(phase, overrun):
+        # FtraceStats, cpu 0. Existing overruns predate this session.
+        return b"\x0a\x0b\x92\x02\x08\x08" + bytes([phase]) + b"\x12\x04\x08\x00\x18" + bytes([overrun])
     trace.write({"overwritten": b"\x0a\x07\x9a\x02\x04\x0a\x02\x68\x01",
                  "lost-ftrace": b"\x0a\x04\x0a\x02\x18\x01",
+                 "bad-page": b"\x0a\x04\x0a\x02\x42\x00",
+                 "no-sched": b"\x0a\x17\x92\x02\x14\x3a\x12sched/sched_switch",
+                 "overrun": stats(1, 4) + stats(2, 5),
+                 "setup-warning": stats(1, 4) + stats(2, 4) + b"\x0a\x06\x92\x02\x03\x3a\x01x",
                  "truncated": b"\x0a\x80"}[mode])
     trace.flush()
     while True:
@@ -367,6 +374,7 @@ typedef unsigned long long u64;
             self.assertEqual(proc.returncode, 0, err)
             self.assertNotIn("duration_ms:", self.log.read_text())
             self.assertIn("write_into_file: true", self.log.read_text())
+            self.assertEqual(self.log.read_text().count("clear_period_ms: 5000"), 1)
             self.assertIn("compact_sched { enabled: false }", self.log.read_text())
             self.assertGreater(self.output.stat().st_size, 0)
             self.assert_clean()
@@ -377,8 +385,15 @@ typedef unsigned long long u64;
 
 
 class SystemOnlyCaptureTest(CaptureTestCase):
+    def test_setup_warning_and_preexisting_cpu_overruns_preserve_output(self):
+        self.env["FAKE_MODE"] = "setup-warning"
+        result = self.run_capture()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"ftrace_setup_errors", result.stderr)
+        self.assertTrue(self.output.is_file())
+
     def test_early_exit_loss_or_truncation_never_publishes_an_incomplete_trace(self):
-        for mode in ("early-success", "overwritten", "lost-ftrace", "truncated"):
+        for mode in ("early-success", "overwritten", "lost-ftrace", "bad-page", "overrun", "no-sched", "truncated"):
             for combined in (False, True):
                 with self.subTest(mode=mode, combined=combined):
                     self.output = self.base / f"{mode}-{combined}.pftrace"
@@ -397,7 +412,7 @@ class SystemOnlyCaptureTest(CaptureTestCase):
                     self.assertGreater(traces[0].stat().st_size, 0)
                     if combined:
                         self.assertEqual(Path(str(self.output) + ".anettrace.tmp").read_bytes(), b"network")
-                    if mode in ("overwritten", "lost-ftrace"):
+                    if mode in ("overwritten", "lost-ftrace", "bad-page", "overrun", "no-sched"):
                         self.assertIn(b"trace is incomplete", result.stderr)
                     self.assert_failed_cleanup(result.stderr)
 
@@ -416,6 +431,7 @@ class SystemOnlyCaptureTest(CaptureTestCase):
                     config = self.log.read_text()
                     self.assertEqual(config.count("write_into_file: true"), 1)
                     self.assertEqual(config.count("file_write_period_ms: 1000\n"), 1)
+                    self.assertEqual(config.count("clear_period_ms: 5000"), 1)
                     self.assertNotIn("max_file_size_bytes", config)
                     self.assertIn("compact_sched { enabled: true }", config)
                     self.assertIn("duration_ms: 62000" if combined else "duration_ms: 32000", config)

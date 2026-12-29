@@ -41,7 +41,7 @@ ERROR_STATS = (
     "sorter_push_event_out_of_order",
 )
 LOSS_STATS = ("overwritten_bytes", "lost_buffer_chunks", "lost_ftrace_events",
-              "network_lost_events", "data_loss_total")
+              "missing_sched_switch", "network_lost_events", "data_loss_total")
 
 
 class MergeError(RuntimeError):
@@ -384,6 +384,11 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
                     f"{verified} raw oplus_adfr_display_id counters already lack values "
                     "in the system trace and cannot be decoded"
                 ]
+            if metrics.get("ftrace_setup_errors"):
+                report.setdefault("warnings", []).append(
+                    "some system events are unavailable on this device; "
+                    "check Perfetto metadata ftrace_setup_errors"
+                )
             check_metrics(
                 metrics,
                 allow_empty_network=args.allow_empty_network,

@@ -125,6 +125,12 @@ static void test_custom_file_settings(void)
 	CHECK(!strcmp(output, "write_into_file: true\nfile_write_period_ms: 250\n"
 		      "duration_ms: 121000\n"));
 	free(output);
+	output = render("write_into_file: /* stream */ true\n", 30, true);
+	CHECK(!strcmp(output, "write_into_file: /* stream */ true\nfile_write_period_ms: 1000\n"));
+	free(output);
+	output = render("file_write_period_ms: 250\nwrite_into_file: true\n", 30, true);
+	CHECK(!strcmp(output, "file_write_period_ms: 250\nwrite_into_file: true\n"));
+	free(output);
 	output = render("max_file_size_bytes: 2000000\nfile_write_period_ms: 250", 30, true);
 	CHECK(!strcmp(output, "max_file_size_bytes: 2000000\nfile_write_period_ms: 250\n"
 		      "write_into_file: true\n"));

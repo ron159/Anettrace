@@ -3,6 +3,7 @@
 #ifndef _H_PERFETTO_TRIM
 #define _H_PERFETTO_TRIM
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -12,6 +13,7 @@
 struct perfetto_window {
 	FILE *previous, *current;
 	uint64_t start_ns, span_ns;
+	bool initial_tree_saved;
 	struct byte_buffer *pending;
 };
 
@@ -26,7 +28,7 @@ int perfetto_window_save(struct perfetto_window *window, int output_fd,
 void perfetto_window_close(struct perfetto_window *window);
 
 /* Descriptors remain owned by the caller. Output is written at its current offset. */
-int perfetto_copy_checked(int input_fd, int output_fd);
+int perfetto_copy_checked(int input_fd, int output_fd, bool *setup_errors);
 
 int perfetto_trim_stream(int input_fd, int output_fd,
 			uint64_t boottime_cutoff_ns, uint64_t monotonic_cutoff_ns);

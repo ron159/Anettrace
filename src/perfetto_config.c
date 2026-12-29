@@ -152,13 +152,13 @@ static bool field_is(const char *name, size_t length, const char *expected)
 }
 
 static int write_without_top_level_duration(int fd, const char *text,
-					    size_t size, const char **streaming)
+					    size_t size, bool *add_write, bool *add_period)
 {
 	enum scan_state state = SCAN_NORMAL;
 	char quote = '\0';
 	size_t cursor = 0, index = 0;
 	unsigned int depth = 0;
-	bool escaped = false;
+	bool escaped = false, read_write_value = false;
 	int err;
 
 	while (index < size) {
@@ -214,6 +214,12 @@ static int write_without_top_level_duration(int fd, const char *text,
 				continue;
 			}
 		}
+		/* Comments and whitespace may separate the field from its value. */
+		if (read_write_value && character != ':' && !isspace((unsigned char)character)) {
+			if (character == 'f' || character == 'F' || character == '0')
+				*add_period = false;
+			read_write_value = false;
+		}
 		if (character == '{' || character == '<' || character == '[') {
 			depth++;
 			index++;
@@ -233,12 +239,14 @@ static int write_without_top_level_duration(int fd, const char *text,
 			       identifier_character(text[identifier_end]))
 				identifier_end++;
 			length = identifier_end - index;
-			if (field_is(text + index, length, "write_into_file") ||
-			    field_is(text + index, length, "output_path"))
-				*streaming = NULL;
-			else if (*streaming &&
-				 field_is(text + index, length, "file_write_period_ms"))
-				*streaming = PERFETTO_WRITE_INTO_FILE;
+			if (field_is(text + index, length, "write_into_file")) {
+				*add_write = false;
+				read_write_value = true;
+			} else if (field_is(text + index, length, "output_path")) {
+				*add_write = *add_period = false;
+			} else if (field_is(text + index, length, "file_write_period_ms")) {
+				*add_period = false;
+			}
 			if (field_is(text + index, length, "duration_ms") &&
 			    (field_end = duration_field_end(text, size, index))) {
 				err = write_all(fd, text + cursor, index - cursor);
@@ -261,7 +269,7 @@ int perfetto_config_write_custom(int output_fd, const char *input_path,
 {
 	char duration_line[64];
 	char *text = NULL;
-	const char *streaming = PERFETTO_FILE_STREAMING;
+	bool add_write = true, add_period = true;
 	size_t size = 0;
 	int length, err;
 
@@ -274,7 +282,7 @@ int perfetto_config_write_custom(int output_fd, const char *input_path,
 		free(text);
 		return -ENODATA;
 	}
-	err = write_without_top_level_duration(output_fd, text, size, &streaming);
+	err = write_without_top_level_duration(output_fd, text, size, &add_write, &add_period);
 	if (err)
 		goto out;
 	if (text[size - 1] != '\n') {
@@ -283,12 +291,11 @@ int perfetto_config_write_custom(int output_fd, const char *input_path,
 			goto out;
 	}
 	/* Preserve explicit user file settings, including a deliberate opt-out. */
-	if (streaming) {
-		err = write_all(output_fd, streaming, strlen(streaming));
-		if (err)
-			goto out;
-	}
-	if (ring_buffer)
+	if (add_write)
+		err = write_all(output_fd, PERFETTO_WRITE_INTO_FILE, strlen(PERFETTO_WRITE_INTO_FILE));
+	if (!err && add_period)
+		err = write_all(output_fd, PERFETTO_WRITE_PERIOD, strlen(PERFETTO_WRITE_PERIOD));
+	if (err || ring_buffer)
 		goto out;
 	length = snprintf(duration_line, sizeof(duration_line),
 			  "duration_ms: %llu\n",

@@ -49,7 +49,9 @@ PERFETTO_TRACE_ROOT = "/data/misc/perfetto-traces"
 OPLUS_SCHED_ASSIST_DEBUG_PATH = "/proc/oplus_scheduler/sched_assist/debug_enabled"
 ANETTRACE_READY_MARKER = "begin trace..."
 ANETTRACE_STARTUP_TIMEOUT_S = 30.0
-PERFETTO_STREAMING = "write_into_file: true\nfile_write_period_ms: 1000\n"
+PERFETTO_WRITE = "write_into_file: true\n"
+PERFETTO_PERIOD = "file_write_period_ms: 1000\n"
+PERFETTO_STREAMING = PERFETTO_WRITE + PERFETTO_PERIOD
 
 UI_ATRACE_CATEGORIES = (
     "aidl",
@@ -155,7 +157,7 @@ def bound_perfetto_config(source: str, duration_s: int) -> str:
     depth = 0
     cursor = 0
     parts: list[str] = []
-    streaming = PERFETTO_STREAMING
+    write, period = PERFETTO_WRITE, PERFETTO_PERIOD
     index = 0
     while index < len(tokens):
         token = tokens[index][0]
@@ -163,10 +165,14 @@ def bound_perfetto_config(source: str, duration_s: int) -> str:
             depth += 1
         elif token in ("}", ">", "]"):
             depth -= 1
-        elif depth == 0 and token in {"write_into_file", "output_path"}:
-            streaming = ""
-        elif depth == 0 and token == "file_write_period_ms" and streaming:
-            streaming = "write_into_file: true\n"
+        elif depth == 0 and token == "output_path":
+            write = period = ""
+        elif depth == 0 and token == "write_into_file":
+            write = ""
+            if index + 2 < len(tokens) and tokens[index + 2][0].lower() in {"false", "f", "0"}:
+                period = ""
+        elif depth == 0 and token == "file_write_period_ms":
+            period = ""
         elif depth == 0 and token == "duration_ms":
             if (index + 2 >= len(tokens) or tokens[index + 1][0] != ":" or
                 not re.fullmatch(r"[+-]?(?:0[xX][\da-fA-F]+|\d+)", tokens[index + 2][0])):
@@ -179,7 +185,7 @@ def bound_perfetto_config(source: str, duration_s: int) -> str:
                 cursor = tokens[index].end()
         index += 1
     parts.append(source[cursor:])
-    return "".join(parts).rstrip() + f"\n{streaming}duration_ms: {duration_s * 1000}\n"
+    return "".join(parts).rstrip() + f"\n{write}{period}duration_ms: {duration_s * 1000}\n"
 
 
 def render_perfetto_config(profile: str, duration_s: int) -> str:
@@ -187,7 +193,10 @@ def render_perfetto_config(profile: str, duration_s: int) -> str:
     if profile not in {"oplus", "ui", "sched", "light", "full", "long"}:
         raise ValueError(f"profile has no Perfetto config: {profile}")
 
-    recording = f"duration_ms: {duration_s * 1000}\n{PERFETTO_STREAMING}flush_period_ms: 30000\n"
+    recording = (
+        f"duration_ms: {duration_s * 1000}\n{PERFETTO_STREAMING}flush_period_ms: 30000\n"
+        "incremental_state_config { clear_period_ms: 5000 }\n"
+    )
     if profile in {"oplus", "ui"}:
         # Match C oplus_perfetto_config / ui_perfetto_config buffer sizing.
         main_buffer_kb = 98304 if profile == "oplus" else 65536
@@ -232,8 +241,7 @@ data_sources: {{
     target_buffer: 2
   }}
 }}
-{recording}incremental_state_config {{ clear_period_ms: 5000 }}
-"""
+{recording}"""
 
     if profile == "sched":
         return f"""buffers: {{
@@ -339,8 +347,7 @@ data_sources: {{
     }}
   }}
 }}
-{extra_sources}{recording}incremental_state_config {{ clear_period_ms: 5000 }}
-"""
+{extra_sources}{recording}"""
 
 
 def run_command(
@@ -691,7 +698,8 @@ def check_raw_system_trace(trace: Path, processor: Path) -> dict[str, int]:
     if len(rows) != 1:
         raise CaptureError("invalid system trace integrity result")
     metrics = {name: int(value) for name, value in rows[0].items()}
-    for name in ("overwritten_bytes", "lost_buffer_chunks", "lost_ftrace_events", "data_loss_total"):
+    for name in ("overwritten_bytes", "lost_buffer_chunks", "lost_ftrace_events",
+                 "missing_sched_switch", "data_loss_total"):
         if metrics[name]:
             raise CaptureError(f"system trace data loss: {name}={metrics[name]}")
     if not (metrics["error_stats_total"] == metrics["systrace_parse_failures"]
@@ -1453,6 +1461,10 @@ def capture(args: argparse.Namespace) -> Path:
             if args.trace_processor:
                 metrics = check_raw_system_trace(output_dir / "system.pftrace", args.trace_processor)
                 manifest["system_integrity"] = metrics
+                if metrics["ftrace_setup_errors"]:
+                    setup = "some system events are unavailable; check Perfetto metadata ftrace_setup_errors"
+                    warnings.append(setup)
+                    print(f"warning: {setup}", file=sys.stderr)
                 if metrics["oplus_counters_without_value"]:
                     warning = f"{metrics['oplus_counters_without_value']} raw oplus_adfr_display_id counters lack values"
             else:

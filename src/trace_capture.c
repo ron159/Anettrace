@@ -125,8 +125,7 @@ static const char ui_perfetto_config[] =
 	"data_sources: { config { name: "
 	"\"android.surfaceflinger.frametimeline\" target_buffer: 2 } }\n"
 	"%s"
-	"%s"
-	"incremental_state_config { clear_period_ms: 5000 }\n";
+	"%s";
 
 /*
  * Based on ui_perfetto_config, adding ftrace_print and ftrace/print to capture
@@ -174,8 +173,7 @@ static const char oplus_perfetto_config[] =
 	"data_sources: { config { name: "
 	"\"android.surfaceflinger.frametimeline\" target_buffer: 2 } }\n"
 	"%s"
-	"%s"
-	"incremental_state_config { clear_period_ms: 5000 }\n";
+	"%s";
 
 /* Keep this aligned with PerfAllInOne's full perfetto_cfg.pbtx profile. */
 static const char full_perfetto_config[] =
@@ -289,8 +287,7 @@ static const char full_perfetto_config[] =
 	"raw_push_atom_id: 100195\n"
 	"} } }\n"
 	"%s"
-	"%s"
-	"incremental_state_config { clear_period_ms: 5000 }\n";
+	"%s";
 
 static int make_default_name(char *path, size_t size, const char *directory)
 {
@@ -495,7 +492,9 @@ static int write_config(__u32 duration_s, const char *profile,
 	char config_text[16384];
 	char duration_line[64] = {};
 	/* Flushing producers alone leaves the central ring unread until stop. */
-	const char *file_config = PERFETTO_FILE_STREAMING "flush_period_ms: 30000\n";
+	const char *file_config = PERFETTO_FILE_STREAMING
+		"flush_period_ms: 30000\n"
+		"incremental_state_config { clear_period_ms: 5000 }\n";
 	const char *compact_sched = ring_buffer ?
 		"compact_sched { enabled: false }\n" :
 		"compact_sched { enabled: true }\n";
@@ -955,6 +954,7 @@ static int merge_traces(void)
 {
 	char temporary[PATH_MAX];
 	off_t system_start, end;
+	bool setup_errors;
 	int input_fd, fd, err;
 
 	err = temporary_path(temporary, sizeof(temporary), "combined");
@@ -981,10 +981,14 @@ static int merge_traces(void)
 		err = -errno;
 		goto close_output;
 	}
-	err = perfetto_copy_checked(input_fd, fd);
+	err = perfetto_copy_checked(input_fd, fd, &setup_errors);
 	close(input_fd);
+	if (setup_errors)
+		pr_warn("some system events are unavailable on this device; check Perfetto metadata ftrace_setup_errors\n");
 	if (err == -ENOBUFS)
-		pr_err("Perfetto reported buffer overwrite, discarded data or lost events, trace is incomplete\n");
+		pr_err("Perfetto reported buffer overwrite, lost events or failed reads/flushes, trace is incomplete\n");
+	if (err == -ENODATA)
+		pr_err("Perfetto could not enable sched/sched_switch, trace is incomplete\n");
 	if (!err) {
 		end = lseek(fd, 0, SEEK_CUR);
 		if (end < 0)
