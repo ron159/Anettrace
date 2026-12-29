@@ -7,6 +7,45 @@ from tests import test_flow_identity as helpers
 class PerfettoOrderTests(unittest.TestCase):
     run_source = helpers.FlowIdentityTests.run_source
 
+    def test_tick_does_not_expire_evidence_ahead_of_buffered_packets(self):
+        code = r'''
+#include <pthread.h>
+#include <time.h>
+typedef long long s64;
+typedef int32_t s32;
+#include "src/progs/shared.h"
+#include "src/perfetto_order.h"
+static struct perfetto_order sample_order;
+static FILE *export_file, *native_file;
+static pthread_mutex_t export_lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t rx_context_lock=PTHREAD_MUTEX_INITIALIZER;
+static u64 capture_end_ns, rx_context, overview, sampled;
+static size_t flow_count=1;
+static struct flow { bool active; u8 protocol; u64 last_ts; } flows[1];
+#define UDP_FLOW_IDLE_NS 30000000000ULL
+static u64 timespec_to_ns(const struct timespec *unused) { return UDP_FLOW_IDLE_NS+100; }
+static void perfetto_export_ordered(const void *p, int cpu, u32 size) {
+    flows[0].last_ts=((const rx_handoff_event_t *)p)->ts;
+}
+static void rx_context_expire(u64 *rx, u64 ts) { *rx=ts; }
+static void write_clock_snapshot_if_due(void) {}
+static void sample_cpu_frequency(u64 ts) { sampled=ts; }
+static void native_packet_overview_flush(u64 ts, bool all) { overview=ts; }
+static void flow_finish(struct flow *f, u64 ts, const char *reason, bool idle) {
+    f->active=false;
+}
+''' + helpers.function(helpers.EXPORT.read_text(), "perfetto_export_tick")
+        result = self.run_source(code, r'''
+export_file=stdout;
+flows[0]=(struct flow){true,IPPROTO_UDP,100};
+rx_handoff_event_t event={.meta=FUNC_TYPE_RX_HANDOFF,.ts=UDP_FLOW_IDLE_NS+99};
+perfetto_order_push(&sample_order,&event,1,sizeof(event),perfetto_export_ordered);
+perfetto_export_tick();
+printf("%d %zu %llu %llu %llu",flows[0].active,sample_order.count,
+       sampled-rx_context, sampled-overview, sampled);
+''')
+        self.assertEqual(result, ["1", "1", "10000000", "10000000", "30000000100"])
+
     def test_stable_bounded_drain_reuse_and_extended_records(self):
         code = r'''
 #include <assert.h>

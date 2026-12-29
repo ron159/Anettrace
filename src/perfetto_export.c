@@ -4198,7 +4198,7 @@ void perfetto_export_mark_capture_end(void)
 void perfetto_export_tick(void)
 {
 	struct timespec monotonic;
-	u64 now = 0;
+	u64 now = 0, through;
 	size_t i;
 
 	if (!export_file && !native_file)
@@ -4209,22 +4209,24 @@ void perfetto_export_tick(void)
 	if (capture_end_ns && now > capture_end_ns)
 		now = capture_end_ns;
 	pthread_mutex_unlock(&export_lock);
-	if (now > PERFETTO_ORDER_NS)
-		perfetto_order_drain(&sample_order, now - PERFETTO_ORDER_NS, perfetto_export_ordered);
+	/* A queued packet may still confirm an owner or refresh an idle flow. */
+	through = now > PERFETTO_ORDER_NS ? now - PERFETTO_ORDER_NS : 0;
+	if (through)
+		perfetto_order_drain(&sample_order, through, perfetto_export_ordered);
 	pthread_mutex_lock(&rx_context_lock);
-	if (now)
-		rx_context_expire(&rx_context, now);
+	if (through)
+		rx_context_expire(&rx_context, through);
 	pthread_mutex_unlock(&rx_context_lock);
 	pthread_mutex_lock(&export_lock);
 	if (export_file || native_file)
 		write_clock_snapshot_if_due();
 	if (now) {
 		sample_cpu_frequency(now);
-		native_packet_overview_flush(now, false);
+		native_packet_overview_flush(through, false);
 		for (i = 0; i < flow_count; i++)
 			if (flows[i].active &&
 			    flows[i].protocol == IPPROTO_UDP &&
-			    now >= flows[i].last_ts + UDP_FLOW_IDLE_NS)
+			    through >= flows[i].last_ts + UDP_FLOW_IDLE_NS)
 				flow_finish(&flows[i],
 					    flows[i].last_ts + UDP_FLOW_IDLE_NS,
 					    "idle_timeout", true);
