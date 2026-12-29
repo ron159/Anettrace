@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 
@@ -56,6 +57,19 @@ class NativeTraceValidationTest(unittest.TestCase):
 
 
 class MergeCapabilityTest(unittest.TestCase):
+    def test_late_system_records_precede_all_read_notifications(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            system, output = root / "system", root / "combined"
+            # Include a noncanonical length varint to catch reserialization.
+            flush = b"\x0a\x85\x00\xaa\x04\x02\x18\x01"
+            read1 = b"\x0a\x87\x00\x40\x09\xaa\x04\x02\x20\x01"
+            read2 = b"\x0a\x07\x40\x0a\xaa\x04\x02\x20\x01"
+            late = b"\x0a\x02\x40\x01"
+            system.write_bytes(flush + read1 + late + read2 + late)
+            MODULE.raw_concatenate((system,), output)
+            self.assertEqual(output.read_bytes(), flush + late * 2 + read1 + read2)
+
     def test_network_precedes_streaming_system_read_markers(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -85,6 +99,16 @@ class MergeCapabilityTest(unittest.TestCase):
 
 
 class IntegrityGateTest(unittest.TestCase):
+    def test_python_api_exposes_columns_as_row_attributes(self) -> None:
+        with mock.patch.object(MODULE, "TraceProcessor") as processor:
+            session = processor.return_value.__enter__.return_value
+            session.query.return_value = [SimpleNamespace(packet_events=17, thread_states=9)]
+            metrics = MODULE.query_integrity(Path("system"), None, full_sort=True)
+            self.assertEqual(metrics, {"packet_events": 17, "thread_states": 9})
+            config = processor.call_args.kwargs["config"]
+            self.assertTrue(config.ingest_ftrace_in_raw)
+            self.assertIn("--full-sort", config.extra_flags)
+
     def test_loss_fails_even_when_absent_network_and_sched_are_allowed(self) -> None:
         for name in MODULE.LOSS_STATS:
             with self.subTest(name=name), self.assertRaisesRegex(MODULE.MergeError, name):

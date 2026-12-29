@@ -21,7 +21,7 @@ try:
     from google.protobuf import proto
     from google.protobuf.message import DecodeError
     from perfetto.protos.perfetto.trace.perfetto_trace_pb2 import TracePacket
-    from perfetto.trace_processor import TraceProcessor
+    from perfetto.trace_processor import TraceProcessor, TraceProcessorConfig
 except ImportError as error:  # pragma: no cover - exercised by CLI users
     raise SystemExit(
         "missing Python dependency; run: uv run --with perfetto==0.57.2 "
@@ -40,7 +40,8 @@ ERROR_STATS = (
     "trace_sorter_negative_timestamp_dropped",
     "sorter_push_event_out_of_order",
 )
-LOSS_STATS = ("overwritten_bytes", "lost_buffer_chunks", "lost_ftrace_events", "data_loss_total")
+LOSS_STATS = ("overwritten_bytes", "lost_buffer_chunks", "lost_ftrace_events",
+              "network_lost_events", "data_loss_total")
 
 
 class MergeError(RuntimeError):
@@ -81,7 +82,7 @@ def run(command: Sequence[str], *, check: bool = True) -> subprocess.CompletedPr
     return result
 
 
-def validate_native_trace(path: Path) -> int:
+def validate_native_trace(path: Path, read_markers: list[tuple[int, int]] | None = None) -> int:
     if not path.is_file() or path.stat().st_size == 0:
         raise MergeError(f"trace is missing or empty: {path}")
     # Trace is a stream of length-delimited field 1 records. Parsing it as
@@ -90,8 +91,12 @@ def validate_native_trace(path: Path) -> int:
     try:
         with path.open("rb") as source:
             while tag := source.read(1):
-                if tag != b"\x0a" or proto.parse_length_prefixed(TracePacket, source) is None:
+                start = source.tell() - 1
+                packet = proto.parse_length_prefixed(TracePacket, source) if tag == b"\x0a" else None
+                if packet is None:
                     raise ValueError("invalid Trace.packet framing")
+                if read_markers is not None and packet.service_event.read_tracing_buffers_completed:
+                    read_markers.append((start, source.tell()))
                 count += 1
     except (DecodeError, ValueError, OverflowError) as error:
         raise MergeError(f"not an uncompressed native Perfetto trace: {path}") from error
@@ -185,11 +190,26 @@ def trace_processor_record(trace_processor: Path | None) -> dict[str, Any]:
 
 
 def raw_concatenate(inputs: Sequence[Path], output: Path) -> None:
+    # The incremental sorter can retire timestamps before late FrameTimeline
+    # packets arrive. Move only the small read notifications, preserving the
+    # exact wire encoding of every packet, including unknown fields.
+    deferred = bytearray()
     with output.open("wb") as destination:
         for path in inputs:
-            validate_native_trace(path)
+            markers: list[tuple[int, int]] = []
+            validate_native_trace(path, markers)
             with path.open("rb") as source:
+                for start, end in markers:
+                    while source.tell() < start:
+                        chunk = source.read(min(start - source.tell(), 1024 * 1024))
+                        if not chunk:
+                            raise MergeError(f"truncated trace while copying: {path}")
+                        destination.write(chunk)
+                    deferred.extend(source.read(end - start))
+                    if source.tell() != end:
+                        raise MergeError(f"truncated read marker: {path}")
                 shutil.copyfileobj(source, destination)
+        destination.write(deferred)
 
 
 def merge_inputs(
@@ -231,22 +251,24 @@ def normalize_metrics(row: dict[str, Any]) -> dict[str, int]:
     return metrics
 
 
-def query_integrity(trace: Path, trace_processor: Path | None) -> dict[str, int]:
+def query_integrity(trace: Path, trace_processor: Path | None, *, full_sort: bool = False) -> dict[str, int]:
     sql = INTEGRITY_SQL.read_text(encoding="utf-8")
+    flags = ["--full-sort"] if full_sort else []
     if trace_processor:
         result = run(
-            [str(trace_processor), "--query-file", str(INTEGRITY_SQL), str(trace)]
+            [str(trace_processor), *flags, "--query-file", str(INTEGRITY_SQL), str(trace)]
         )
         rows = list(csv.DictReader(result.stdout.splitlines()))
     else:
         try:
-            with TraceProcessor(trace=str(trace)) as processor:
-                rows = list(processor.query(sql))
+            config = TraceProcessorConfig(ingest_ftrace_in_raw=True, extra_flags=flags)
+            with TraceProcessor(trace=str(trace), config=config) as processor:
+                rows = [vars(row) for row in processor.query(sql)]
         except Exception as error:
             raise MergeError(f"Trace Processor could not load the merged trace: {error}") from error
     if len(rows) != 1:
         raise MergeError(f"integrity query returned {len(rows)} rows, expected one")
-    return normalize_metrics(dict(rows[0]))
+    return normalize_metrics(rows[0])
 
 
 def check_metrics(
@@ -354,7 +376,8 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
             report.update(method=method, command=command, integrity=metrics)
             verified = incomplete_oplus_counters(metrics)
             if verified:
-                source = query_integrity(args.system_trace.resolve(), trace_processor)
+                # The unmodified input still contains incremental read markers.
+                source = query_integrity(args.system_trace.resolve(), trace_processor, full_sort=True)
                 if verified != incomplete_oplus_counters(source):
                     raise MergeError("unverified systrace import errors")
                 report["warnings"] = [

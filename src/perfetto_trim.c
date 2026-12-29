@@ -612,6 +612,10 @@ static int check_trace_stats(const struct wire_field *stats)
 
 		if (err)
 			return err;
+		if (buffer.wire == 0 &&
+		    ((buffer.number == 14 && buffer.value) ||      /* flushes_failed */
+		     (buffer.number == 15 && buffer.value == 2))) /* final_flush_outcome */
+			return -ENOBUFS;
 		if (buffer.number != 1 || buffer.wire != 2)
 			continue;
 		p = buffer.payload;
@@ -637,7 +641,8 @@ static int check_trace_stats(const struct wire_field *stats)
 	return 0;
 }
 
-static int check_packet(const unsigned char *cursor, const unsigned char *end)
+static int check_packet(const unsigned char *cursor, const unsigned char *end,
+			bool *read_completed)
 {
 	while (cursor < end) {
 		struct wire_field field;
@@ -649,6 +654,13 @@ static int check_packet(const unsigned char *cursor, const unsigned char *end)
 			continue;
 		if (field.number == 35) { /* TracePacket.trace_stats */
 			err = check_trace_stats(&field);
+		} else if (field.number == 69) { /* TracingServiceEvent */
+			uint64_t value = 0;
+			bool present;
+
+			err = message_varint(&field, 4, &value, &present);
+			if (!err && present && value)
+				*read_completed = true;
 		} else if (field.number == 1) { /* FtraceEventBundle.lost_events */
 			uint64_t lost = 0;
 			bool present;
@@ -666,15 +678,16 @@ static int check_packet(const unsigned char *cursor, const unsigned char *end)
 /* Both a live pipe and a saved system trace may split a packet across reads.
  * Keep the original bytes and buffer at most one incomplete packet. */
 static int consume_packets(struct byte_buffer *buffer, struct perfetto_window *window,
-			   int header_fd, uint64_t now_ns, const void *data, size_t size)
+			   int output_fd, uint64_t now_ns, const void *data, size_t size,
+			   struct byte_buffer *deferred_reads)
 {
-	const unsigned char *cursor, *end;
+	const unsigned char *cursor, *end, *start;
 	int err;
 
 	err = buffer_append(buffer, data, size);
 	if (err)
 		return err;
-	cursor = buffer->data;
+	start = cursor = buffer->data;
 	end = cursor + buffer->size;
 	while (cursor < end) {
 		const unsigned char *payload;
@@ -693,9 +706,22 @@ static int consume_packets(struct byte_buffer *buffer, struct perfetto_window *w
 			break;
 		packet_size = (size_t)(payload - cursor) + length;
 		if (!window) {
-			err = check_packet(payload, payload + length);
+			bool read_completed = false;
+
+			err = check_packet(payload, payload + length, &read_completed);
 			if (err)
 				return err;
+			/* The default importer retires old timestamps on these
+			 * notifications. Late FrameTimeline events can still refer
+			 * to them. Preserve every notification after the data. */
+			if (read_completed) {
+				err = write_exact(output_fd, start, cursor - start);
+				if (!err)
+					err = buffer_append(deferred_reads, cursor, packet_size);
+				if (err)
+					return err;
+				start = cursor + packet_size;
+			}
 			cursor += packet_size;
 			continue;
 		}
@@ -725,10 +751,15 @@ static int consume_packets(struct byte_buffer *buffer, struct perfetto_window *w
 		if (window->start_ns)
 			err = perfetto_window_write(window, now_ns, cursor, packet_size);
 		else
-			err = write_exact(header_fd, cursor, packet_size);
+			err = write_exact(output_fd, cursor, packet_size);
 		if (err)
 			return err;
 		cursor += packet_size;
+	}
+	if (!window) {
+		err = write_exact(output_fd, start, cursor - start);
+		if (err)
+			return err;
 	}
 	buffer->size = (size_t)(end - cursor);
 	if (buffer->size)
@@ -744,12 +775,12 @@ int perfetto_window_feed(struct perfetto_window *window, int header_fd, uint64_t
 		if (!window->pending)
 			return -ENOMEM;
 	}
-	return consume_packets(window->pending, window, header_fd, now_ns, data, size);
+	return consume_packets(window->pending, window, header_fd, now_ns, data, size, NULL);
 }
 
 int perfetto_copy_checked(int input_fd, int output_fd)
 {
-	struct byte_buffer pending = {};
+	struct byte_buffer pending = {}, deferred_reads = {};
 	unsigned char block[64 * 1024];
 	int err = 0;
 
@@ -762,10 +793,12 @@ int perfetto_copy_checked(int input_fd, int output_fd)
 			err = bytes < 0 ? -errno : (pending.size ? -EBADMSG : 0);
 			break;
 		}
-		err = consume_packets(&pending, NULL, -1, 0, block, (size_t)bytes);
-		if (!err)
-			err = write_exact(output_fd, block, (size_t)bytes);
+		err = consume_packets(&pending, NULL, output_fd, 0, block,
+				      (size_t)bytes, &deferred_reads);
 	}
+	if (!err)
+		err = write_exact(output_fd, deferred_reads.data, deferred_reads.size);
+	free(deferred_reads.data);
 	free(pending.data);
 	return err;
 }

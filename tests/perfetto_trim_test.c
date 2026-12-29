@@ -176,6 +176,53 @@ cleanup:
 	return result;
 }
 
+static int run_copy_test(void)
+{
+	/* A late frame can have an earlier timestamp than an already read
+	 * batch. Only the read notifications should move, byte for byte. */
+	static const unsigned char input[] = {
+		0x0a, 0x05, 0xaa, 0x04, 2, 0x18, 1, /* all_data_sources_flushed */
+		0x0a, 0x07, 0x40, 9, 0xaa, 0x04, 2, 0x20, 1,
+		0x0a, 0x02, 0x40, 8,
+		0x0a, 0x07, 0x40, 10, 0xaa, 0x04, 2, 0x20, 1,
+		0x0a, 0x02, 0x40, 7,
+	};
+	static const unsigned char expected[] = {
+		0x0a, 0x05, 0xaa, 0x04, 2, 0x18, 1,
+		0x0a, 0x02, 0x40, 8,
+		0x0a, 0x02, 0x40, 7,
+		0x0a, 0x07, 0x40, 9, 0xaa, 0x04, 2, 0x20, 1,
+		0x0a, 0x07, 0x40, 10, 0xaa, 0x04, 2, 0x20, 1,
+	};
+	static const unsigned char failed_flush[] = {
+		0x0a, 5, 0x9a, 0x02, 2, 0x78, 2,
+	};
+	unsigned char actual[sizeof(expected) + 1];
+	FILE *src = tmpfile(), *dst = tmpfile();
+	int result = 1;
+
+	if (!src || !dst)
+		goto cleanup;
+	if (write_all(fileno(src), input, sizeof(input)) ||
+	    lseek(fileno(src), 0, SEEK_SET) < 0 ||
+	    perfetto_copy_checked(fileno(src), fileno(dst)) ||
+	    lseek(fileno(dst), 0, SEEK_SET) < 0 ||
+	    read(fileno(dst), actual, sizeof(actual)) != (ssize_t)sizeof(expected) ||
+	    memcmp(actual, expected, sizeof(expected)))
+		goto cleanup;
+	if (write_all(fileno(src), failed_flush, sizeof(failed_flush)) ||
+	    lseek(fileno(src), sizeof(input), SEEK_SET) < 0 ||
+	    perfetto_copy_checked(fileno(src), fileno(dst)) != -ENOBUFS)
+		goto cleanup;
+	result = 0;
+cleanup:
+	if (src)
+		fclose(src);
+	if (dst)
+		fclose(dst);
+	return result;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc == 3) {
@@ -188,6 +235,10 @@ int main(int argc, char **argv)
 	}
 	if (run_trim_test()) {
 		fprintf(stderr, "Perfetto time-window trim test failed\n");
+		return 1;
+	}
+	if (run_copy_test()) {
+		fprintf(stderr, "Perfetto checked stream copy test failed\n");
 		return 1;
 	}
 	if (run_window_test()) {

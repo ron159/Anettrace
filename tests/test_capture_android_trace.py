@@ -237,6 +237,20 @@ class CliContractTest(unittest.TestCase):
 
 
 class OutputValidationTest(unittest.TestCase):
+    def test_raw_capture_rejects_buffer_loss_without_converting_network_events(self) -> None:
+        fields = ("overwritten_bytes,lost_buffer_chunks,lost_ftrace_events,data_loss_total,"
+                  "error_stats_total,systrace_parse_failures,oplus_counters_without_value\n")
+        with mock.patch.object(MODULE, "run_command") as run:
+            def check(row):
+                run.return_value.stdout = fields + row + "\n"
+                return MODULE.check_raw_system_trace(Path("system"), Path("processor"))
+            self.assertEqual(check("0,0,0,0,2,2,2")["systrace_parse_failures"], 2)
+            self.assertIn("--full-sort", run.call_args.args[0])
+            for bad in ("1,0,0,0,0,0,0", "0,1,0,0,0,0,0", "0,0,1,0,0,0,0",
+                        "0,0,0,1,0,0,0", "0,0,0,0,2,2,1"):
+                with self.subTest(bad=bad), self.assertRaises(MODULE.CaptureError):
+                    check(bad)
+
     def test_fixture_has_required_clock_and_trace_end(self) -> None:
         summary = MODULE.validate_event_stream(ROOT / "tests" / "fixtures" / "perfetto-events.jsonl")
         self.assertEqual(summary["records"], 16)
@@ -902,7 +916,8 @@ class OplusSchedAssistTest(unittest.TestCase):
             self.assertEqual(adb_ok.node_value, "0")
             manifest = MODULE.json.loads(manifest_path.read_text(encoding="utf-8"))
             self.assertEqual(manifest["profile"], "oplus")
-            self.assertEqual(manifest["warnings"], [])
+            self.assertEqual(len(manifest["warnings"]), 1)
+            self.assertIn("raw system trace is unverified", manifest["warnings"][0])
 
             # 2. Failure during Perfetto readiness still restores debug_enabled.
             args.out = root / "fail"

@@ -39,6 +39,10 @@ SELECT
   (SELECT COALESCE(SUM(value), 0) FROM stats
    WHERE name IN ('ftrace_cpu_overrun_delta', 'ftrace_cpu_dropped_events_delta')
      AND value > 0) AS lost_ftrace_events,
+  (SELECT COALESCE(MAX(CAST(extract_arg(arg_set_id, 'debug.lost_events') AS INT)), 0)
+        + COALESCE(MAX(CAST(extract_arg(arg_set_id, 'debug.queue_lost_events') AS INT)), 0)
+   FROM slice WHERE category GLOB 'anettrace*' AND name IN ('trace_end', 'capture_queue'))
+    AS network_lost_events,
   (SELECT COALESCE(SUM(value), 0) FROM stats
    WHERE severity = 'data_loss' AND value > 0) AS data_loss_total,
   (SELECT COALESCE(SUM(value), 0) FROM stats

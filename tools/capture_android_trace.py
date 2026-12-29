@@ -11,6 +11,7 @@ executables.
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import importlib.util
 import json
@@ -681,6 +682,24 @@ def convert_events(events: Path, output: Path) -> list[str]:
     return command
 
 
+def check_raw_system_trace(trace: Path, processor: Path) -> dict[str, int]:
+    # --skip-convert retains the exact on-device file, including periodic read
+    # markers. Sort the complete stream to include late FrameTimeline events.
+    sql = ROOT / "tools" / "perfetto_sql" / "anettrace_integrity.sql"
+    result = run_command([str(processor), "--full-sort", "--query-file", str(sql), str(trace)])
+    rows = list(csv.DictReader(result.stdout.splitlines()))
+    if len(rows) != 1:
+        raise CaptureError("invalid system trace integrity result")
+    metrics = {name: int(value) for name, value in rows[0].items()}
+    for name in ("overwritten_bytes", "lost_buffer_chunks", "lost_ftrace_events", "data_loss_total"):
+        if metrics[name]:
+            raise CaptureError(f"system trace data loss: {name}={metrics[name]}")
+    if not (metrics["error_stats_total"] == metrics["systrace_parse_failures"]
+            == metrics["oplus_counters_without_value"]):
+        raise CaptureError("Trace Processor reported system trace import errors")
+    return metrics
+
+
 def perfetto_python_command(script: Path, *arguments: str) -> list[str]:
     if importlib.util.find_spec("perfetto") is not None:
         return [sys.executable, str(script), *arguments]
@@ -864,7 +883,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--trace-processor",
         type=Path,
-        help="Trace Processor CLI used for strict merge validation",
+        help="Trace Processor CLI used for strict merge or raw system trace validation",
     )
     parser.add_argument(
         "--max-device-file-mib",
@@ -1429,7 +1448,19 @@ def capture(args: argparse.Namespace) -> Path:
             raise CaptureError("Anettrace reported lost events, see the session manifest")
 
         anettrace_trace = output_dir / "anettrace.pftrace"
-        if not args.skip_convert:
+        if args.skip_convert and args.profile != "none":
+            warning = None
+            if args.trace_processor:
+                metrics = check_raw_system_trace(output_dir / "system.pftrace", args.trace_processor)
+                manifest["system_integrity"] = metrics
+                if metrics["oplus_counters_without_value"]:
+                    warning = f"{metrics['oplus_counters_without_value']} raw oplus_adfr_display_id counters lack values"
+            else:
+                warning = "raw system trace is unverified; use --trace-processor to check for data loss"
+            if warning:
+                warnings.append(warning)
+                print(f"warning: {warning}", file=sys.stderr)
+        elif not args.skip_convert:
             commands["converter"] = convert_events(events_path, anettrace_trace)
             if args.profile != "none":
                 merge_command, merge_report = merge_and_validate(
