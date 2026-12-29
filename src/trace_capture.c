@@ -1528,7 +1528,7 @@ out:
 	return err;
 }
 
-void trace_capture_abort(void)
+static void abort_capture(bool preserve)
 {
 	int status;
 
@@ -1538,5 +1538,17 @@ void trace_capture_abort(void)
 	}
 	finish_ring(0, 0);
 	oplus_sched_assist_restore();
-	cleanup_temporary(true);
+	cleanup_temporary(preserve);
+}
+
+void trace_capture_cancel_startup(void)
+{
+	/* The network path has only been reserved, never created by us. */
+	capture.network_trace[0] = '\0';
+	abort_capture(false);
+}
+
+void trace_capture_abort(void)
+{
+	abort_capture(true);
 }

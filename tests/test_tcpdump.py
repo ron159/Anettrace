@@ -124,6 +124,8 @@ signal.pause()
                                 cwd=base, env=env, input=events.encode(), capture_output=True, timeout=15)
         self.assertEqual(result.returncode == 0, success, result)
         self.assertGreaterEqual(result.returncode, 0)
+        if "PATH" in options:
+            self.assertIn(b"cannot execute tcpdump", result.stderr)
         self.assertFalse(set(base.iterdir()) - {base / "fixture", output})
         if exists:
             self.assertEqual(output.read_bytes(), b"original")
@@ -176,6 +178,7 @@ signal.pause()
         self.assertIn("tid=4", packets[1][3])
 
     def test_errors_cleanup_and_explicit_loss(self):
+        self.assertFalse(self.capture([], PATH=str(self.bin_dir / "missing"), success=False).exists())
         self.assertFalse(self.capture([], FAIL="1", success=False).exists())
         self.assertFalse(self.capture([], tail=b"short", success=False).exists())
         self.assertFalse(self.capture([], ABORT_CAPTURE="1").exists())

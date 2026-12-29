@@ -851,7 +851,7 @@ static int prepare_network_capture(void)
 
 int main(int argc, char *argv[])
 {
-	int capture_err = 0;
+	int tcpdump_err = 0;
 	int poll_err;
 	bool traffic_started = false;
 
@@ -889,10 +889,10 @@ int main(int argc, char *argv[])
 					&system_capture_stop))
 			goto err;
 		if (trace_ctx.args.tcpdump) {
-			capture_err = tcpdump_start(trace_capture_output_path(),
+			tcpdump_err = tcpdump_start(trace_capture_output_path(),
 				trace_ctx.args.ring_buffer ? trace_ctx.args.duration : 0);
-			if (capture_err) {
-				pr_err("failed to start tcpdump -i any: %s\n", strerror(-capture_err));
+			if (tcpdump_err) {
+				pr_err("failed to start tcpdump -i any: %s\n", strerror(-tcpdump_err));
 				goto err;
 			}
 		}
@@ -933,8 +933,11 @@ int main(int argc, char *argv[])
 		return -1;
 	}
 	if (trace_ctx.args.capture_trace) {
-		capture_err = trace_capture_finish();
-		if (tcpdump_finish(!capture_err) || capture_err)
+		int capture_err = trace_capture_finish();
+
+		/* A system-trace failure must not discard complete packet data. */
+		tcpdump_err = tcpdump_finish(true);
+		if (tcpdump_err || capture_err)
 			return -1;
 	}
 	/* Finish draining and preserve the output and its loss counts, but
@@ -948,6 +951,9 @@ err:
 		traffic_stop(false);
 	perfetto_export_close(0);
 	tcpdump_finish(false);
-	trace_capture_abort();
+	if (tcpdump_err)
+		trace_capture_cancel_startup();
+	else
+		trace_capture_abort();
 	return -1;
 }

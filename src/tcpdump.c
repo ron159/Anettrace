@@ -101,7 +101,7 @@ static int start_child(void)
 		close(fds[1]);
 		execlp("tcpdump", "tcpdump", "-i", "any", "-nn", "-p", "-s", "0",
 		       "-B", "8192", "--immediate-mode", "-U", "-w", "-", (char *)NULL);
-		_exit(127);
+		_exit(errno == ENOENT ? 127 : 126);
 	}
 	err = errno;
 	close(fds[1]);
@@ -176,7 +176,12 @@ int tcpdump_start(const char *trace_path, uint32_t window_s)
 	if (!err)
 		err = wait_ready();
 	if (err) {
-		tcpdump_finish(false);
+		int child_err = tcpdump_finish(false);
+
+		if (child_err == -ENOENT || child_err == -EACCES) {
+			fprintf(stderr, "cannot execute tcpdump; check PATH and executable permissions\n");
+			return child_err;
+		}
 		return err;
 	}
 	fprintf(stderr, "tcpdump -i any: capturing full packets across all UIDs; "
@@ -230,8 +235,16 @@ static int reap_child(void)
 
 	for (int i = 0; i < 500; i++) {
 		pid = waitpid(dump.pid, &status, WNOHANG);
-		if (pid == dump.pid)
-			return WIFEXITED(status) && !WEXITSTATUS(status) ? 0 : -EIO;
+		if (pid == dump.pid) {
+			if (!WIFEXITED(status))
+				return -EIO;
+			switch (WEXITSTATUS(status)) {
+			case 0: return 0;
+			case 126: return -EACCES;
+			case 127: return -ENOENT;
+			default: return -EIO;
+			}
+		}
 		if (pid < 0 && errno != EINTR)
 			return -errno;
 		usleep(10000);
@@ -323,7 +336,7 @@ int tcpdump_finish(bool publish)
 			fprintf(stderr, "%s", log);
 		fclose(dump.log);
 	}
-	if (dump.error)
+	if (!err && dump.error)
 		err = dump.error;
 	if (publish && dump.started && !err) {
 		err = publish_pcapng();
