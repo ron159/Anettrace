@@ -102,6 +102,8 @@ NetworkToolbox 只需启动一次 Anettrace。等待 `begin trace...` 后进行�
 
 停止后设备端按时间和有方向的五元组匹配 TCP/UDP，核对 IP 长度、IPv4 ID 和 TCP 序列号、确认号、标记位。发送端取实际提交线程，接收端沿同一报文实例查找应用复制或释放线程。Wireshark 可用 `frame.comment contains "NetWorker"` 或 `frame.comment contains "tid=1234)"` 过滤。缺少证据显示 `unknown`，多个线程冲突显示 `ambiguous`。未匹配、分片、聚合或其他协议的包仍保留。原始数据只临时写入匿名文件，需预留合并期间的存储空间。
 
+使用默认精简模式或 `--trace-tags` 联合抓包时，支持原始跟踪点的 kprobe 后端还会保留已跟踪报文的 `netif_receive_skb` 时间。如果缺少传输层接收事件，同一报文实例在 1 秒内被应用读取，Perfetto 会在 `Anettrace metadata` 上标出该内核观测点和 CPU。它不会替代线程归属证据，也不会改变 pcapng 中的原包。
+
 ## 必要说明
 
 - 所有内置系统配置均采集 CPU 变频事件和每核频率快照。仅系统、联合及滚动抓包均可查看 `cpufreq` 轨道。独立 JSONL 和主机 `none` 通过 sysfs 采样，详见[采集配置与限制](docs/capture-buffers.md)。

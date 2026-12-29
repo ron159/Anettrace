@@ -2660,6 +2660,31 @@ static bool trace_is_rx_copy(const trace_t *trace)
 			 !strcmp(trace->name, "skb_consume_udp"));
 }
 
+/* The raw hook observed a CPU and a timestamp, not the reader's context.
+ * Use a neutral track and correlate by the same packet instance only. */
+static void native_export_ingress(const detail_event_t *detail, u64 id, const char *flow,
+				  const char *src, const char *dst)
+{
+	const packet_t *pkt = &detail->pkt;
+	struct native_track *global = native_global_track();
+	struct proto_buffer event = {};
+	char name[96];
+
+	if (!global)
+		return;
+	snprintf(name, sizeof(name), "RX %s (%uB) [netif_receive_skb]", flow, pkt->pkt_len);
+	native_event_start(&event, 3, global->uuid, name, "anettrace.packet");
+	native_annotation_id(&event, "pkt", id);
+	native_annotation_string(&event, "dir", direction_name(PACKET_DIRECTION_RX));
+	native_annotation_string(&event, "stage", "netif_receive_skb");
+	native_annotation_uint(&event, "cpu", detail->ingress_cpu);
+	native_annotation_string(&event, "src", src);
+	native_annotation_string(&event, "dst", dst);
+	native_annotation_uint(&event, "len", pkt->pkt_len);
+	native_event_write(pkt->ts - detail->ingress_age_ns, &event);
+	proto_free(&event);
+}
+
 static void native_export_packet_event(const detail_event_t *detail,
 					trace_t *trace, int cpu, u32 size)
 {
@@ -2683,9 +2708,6 @@ static void native_export_packet_event(const detail_event_t *detail,
 
 	if (trace_ctx.args.socket_overview)
 		native_packet_overview_observe(detail);
-	thread = native_thread_net_track(event->tgid, event->tid, detail->task);
-	if (!thread)
-		return;
 	packet_addresses(pkt, source, sizeof(source), dest, sizeof(dest));
 	format_packet_flow_label(flow_id, pkt, flow_tag, sizeof(flow_tag));
 	packet_submission_ids(detail, &io_id, &call_id, &socket_id);
@@ -2696,6 +2718,11 @@ static void native_export_packet_event(const detail_event_t *detail,
 		format_endpoint(source, ntohs(pkt->l4.min.sport), src, sizeof(src));
 		format_endpoint(dest, ntohs(pkt->l4.min.dport), dst, sizeof(dst));
 	}
+	if (rx_copy && detail->ingress_age_ns && !detailed)
+		native_export_ingress(detail, id, flow_tag, src, dst);
+	thread = native_thread_net_track(event->tgid, event->tid, detail->task);
+	if (!thread)
+		return;
 	flags_str[0] = '\0';
 	if (pkt->proto_l4 == IPPROTO_TCP)
 		format_tcp_flags(pkt->l4.tcp.flags, flags_str, sizeof(flags_str));
