@@ -3942,16 +3942,17 @@ static void observe_tcpdump_packet(const detail_event_t *detail, const trace_t *
 
 	if (pkt->proto_l4 != IPPROTO_TCP && pkt->proto_l4 != IPPROTO_UDP)
 		return;
-	e.packet_id = packet_id(pkt, detail->key, detail->key_generation);
+	if (detail->key && detail->key_generation)
+		e.packet_id = packet_id(pkt, detail->key, detail->key_generation);
 	if (trace_is_rx_copy(trace)) {
-		if (!detail->key_generation || (detail->io_role != 2 && detail->io_role != 3))
+		if (!e.packet_id || (detail->io_role != 2 && detail->io_role != 3))
 			return;
 		e.stage = PACKET_APP_RX;
 	} else {
 		if (detail->direction == PACKET_DIRECTION_TX &&
 		    !strcmp(trace->name, "dev_hard_start_xmit")) {
 			e.stage = PACKET_TX;
-		} else if (detail->direction == PACKET_DIRECTION_RX && detail->key_generation &&
+		} else if (detail->direction == PACKET_DIRECTION_RX && e.packet_id &&
 			   flow_packet_anchor(trace, pkt->proto_l4, detail->direction)) {
 			e.stage = PACKET_RX;
 		} else {

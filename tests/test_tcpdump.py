@@ -155,6 +155,18 @@ signal.pause()
             output = self.capture([(2 * NS, changed, len(changed))], events)
             self.assertNotIn("NetWorker", next(read_packets(output))[3])
 
+    def test_loopback_copy_without_rx_probe_requires_same_packet_instance(self):
+        data = frame()
+        rows = [(2 * NS, data, len(data))]
+        write = evidence(0, packet=77, tid=50, task="Writer")
+        copy = evidence(2, stamp=4 * NS, packet=77, tid=51, task="Reader")
+        comment = next(read_packets(self.capture(rows, write + copy)))[3]
+        self.assertEqual(comment, "Anettrace TX=Writer (pid=42 tid=50) RX=Reader (pid=42 tid=51)")
+        for other in (evidence(0, packet=78), write + evidence(0, packet=78),
+                      evidence(0, packet=0)):
+            comment = next(read_packets(self.capture(rows, other + copy)))[3]
+            self.assertIn("RX=unknown", comment)
+
     def test_no_guess_from_tuple_owner_or_nearby_conflicting_threads(self):
         data = frame()
         rows = [(2 * NS, data, len(data)), (3 * NS, data, len(data)),

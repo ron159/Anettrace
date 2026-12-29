@@ -267,7 +267,8 @@ static void find_reader(const struct view *view, uint64_t packet_id, struct matc
 static void find_threads(const struct view *view, const struct packet_key *key,
 			 uint64_t ts, struct match *tx, struct match *rx)
 {
-	uint64_t slot = ts / MATCH_NS;
+	uint64_t slot = ts / MATCH_NS, tx_packet = 0;
+	bool unique = true;
 
 	for (int delta = -1; delta <= 1; delta++) {
 		uint64_t id = view->heads[bucket(key, slot + delta)];
@@ -280,12 +281,21 @@ static void find_threads(const struct view *view, const struct packet_key *key,
 			if (e->stage == PACKET_APP_RX || e->time_ns > ts + MATCH_NS ||
 			    e->time_ns + MATCH_NS < ts || memcmp(key, &e->key, sizeof(*key)))
 				continue;
-			if (e->stage == PACKET_TX)
+			if (e->stage == PACKET_TX) {
 				consider(tx, e);
-			else
+				if (!e->packet_id || (tx_packet && tx_packet != e->packet_id))
+					unique = false;
+				tx_packet = e->packet_id;
+			} else {
 				find_reader(view, e->packet_id, rx);
+			}
 		}
 	}
+	/* On loopback the same skb can reach the application even when the
+	 * RX boundary probe is missing. Require an exact, unique instance and
+	 * a real application copy. Never infer the reader from the sender. */
+	if (!rx->thread && !rx->missing && unique && tx_packet)
+		find_reader(view, tx_packet, rx);
 }
 
 /* Linux comm can end in a partial UTF-8 sequence. Keep the packet comment
