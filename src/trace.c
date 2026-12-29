@@ -1876,12 +1876,14 @@ int trace_poll()
 			if (err >= 0 || err == -EINTR)
 				err = disable_err;
 		}
+		/* Draining can take time. Anchor both windows at producer shutdown
+		 * so the backlog cannot push earlier samples out of the window. */
+		perfetto_export_mark_capture_end();
+		if (capture_async)
+			trace_capture_stop();
 		drain_err = perf_buffer__consume(pb);
 		if (drain_err < 0 && (err >= 0 || err == -EINTR))
 			err = drain_err;
-		if (capture_async)
-			trace_capture_stop();
-		perfetto_export_mark_capture_end();
 		if (capture_async) {
 			capture_queue_stop();
 			capture_async = false;
