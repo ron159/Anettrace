@@ -835,9 +835,10 @@ static int consume_packets(struct byte_buffer *buffer, struct perfetto_window *w
 			cursor += packet_size;
 			continue;
 		}
-		/* linux.process_stats may emit its only complete process tree
-		 * after the first ftrace batch. Keep it once across rotations. */
-		if (!window->start_ns || !window->initial_tree_saved) {
+		/* A process can start after the initial scan and remain active for
+		 * many rotations. Its only ProcessTree update must outlive the
+		 * event segment it arrived in. Stream these packets to the header. */
+		{
 			const unsigned char *p = payload;
 			const unsigned char *limit = payload + length;
 
@@ -847,9 +848,7 @@ static int consume_packets(struct byte_buffer *buffer, struct perfetto_window *w
 				err = next_field(&p, limit, &field);
 				if (err)
 					return err;
-				if (field.number == 2 && field.wire == 2 &&
-				    !window->initial_tree_saved) {
-					window->initial_tree_saved = true;
+				if (field.number == 2 && field.wire == 2) {
 					header = true;
 					break;
 				}

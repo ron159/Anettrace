@@ -136,10 +136,12 @@ static int run_window_test(void)
 {
 	static const unsigned char header[] = {0x0a, 0x02, 0x32, 0};
 	static const unsigned char initial_tree[] = {0x0a, 4, 0x40, 2, 0x12, 0};
+	static const unsigned char early_update[] = {0x0a, 4, 0x40, 3, 0x12, 0};
 	static const unsigned char tree_update[] = {0x0a, 4, 0x40, 7, 0x12, 0};
 	static const unsigned char expected[] = {
 		0x0a, 0x02, 0x32, 0,
 		0x0a, 4, 0x40, 2, 0x12, 0, /* initial tree survives rotation */
+		0x0a, 4, 0x40, 3, 0x12, 0, /* process created in an expired segment */
 		0x0a, 4, 0x40, 7, 0x12, 0, /* metadata preceding the cutoff */
 		0x0a, 0x02, 0x40, 9,
 		0x0a, 0x02, 0x40, 10, 0x0a, 0x02, 0x40, 11,
@@ -160,6 +162,8 @@ static int run_window_test(void)
 		unsigned char packet[] = {0x0a, 0x02, 0x40, i};
 
 		if (i == 2 && perfetto_window_feed(&window, fd, i, initial_tree, sizeof(initial_tree)))
+			goto cleanup;
+		if (i == 3 && perfetto_window_feed(&window, fd, i, early_update, sizeof(early_update)))
 			goto cleanup;
 		if (i == 7 && perfetto_window_feed(&window, fd, i, tree_update, sizeof(tree_update)))
 			goto cleanup;

@@ -13,7 +13,6 @@
 struct perfetto_window {
 	FILE *previous, *current;
 	uint64_t start_ns, span_ns;
-	bool initial_tree_saved;
 	struct byte_buffer *pending;
 };
 
