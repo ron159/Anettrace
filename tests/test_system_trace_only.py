@@ -319,8 +319,9 @@ class CaptureTestCase(unittest.TestCase):
         cls.build = tempfile.TemporaryDirectory(prefix="anettrace-system-build-")
         cls.addClassCleanup(cls.build.cleanup)
         base = Path(cls.build.name)
-        (base / "linux").mkdir()
-        (base / "linux/types.h").write_text("typedef unsigned int __u32;\n")
+        if sys.platform == "darwin":
+            (base / "linux").mkdir()
+            (base / "linux/types.h").write_text("typedef unsigned int __u32;\n")
         # Isolate logging/types only; compile the actual capture/config/trim code.
         (base / "sys_utils.h").write_text('''
 #include <stdio.h>
