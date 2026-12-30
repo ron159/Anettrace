@@ -134,6 +134,12 @@ signal.pause()
                                 cwd=base, env=env, input=events.encode(), capture_output=True, timeout=15)
         self.assertEqual(result.returncode == 0, success, result)
         self.assertGreaterEqual(result.returncode, 0)
+        if success:
+            self.assertEqual(result.stderr.count(b"tcpdump: listening on any"), 1)
+            self.assertLess(result.stderr.index(b"tcpdump: listening on any"),
+                            result.stderr.index(b"tcpdump -i any: capturing"))
+            self.assertLess(result.stderr.index(b"tcpdump -i any: capturing"),
+                            result.stderr.index(b"packets captured"))
         if excluded is not None:
             self.assertIn(f"packets outside capture window: {excluded}\n".encode(), result.stdout)
         if "PATH" in options:

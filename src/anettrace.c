@@ -367,7 +367,7 @@ static void do_parse_args(int argc, char *argv[])
 			.type = OPTION_U32,
 			.set = &capture_queue_set,
 			.desc = "raw event export queue in MiB: 1..512; requires --capture-trace;\n"
-				"                     default 32, or 256 for unfiltered --force in any mode",
+				"                     default 32, or 256 with --force even when filtered",
 		},
 		{
 			.lname = "output", .dest = &trace_args->output,
@@ -867,7 +867,7 @@ int main(int argc, char *argv[])
 					trace_ctx.args.duration,
 					trace_ctx.args.trace_profile,
 					trace_ctx.args.perfetto_config,
-					trace_ctx.args.ring_buffer, NULL,
+					trace_ctx.args.ring_buffer, false, NULL,
 					&system_capture_stop))
 			return -1;
 		return trace_capture_wait_system(&system_capture_stop) ? -1 : 0;
@@ -885,16 +885,14 @@ int main(int argc, char *argv[])
 					trace_ctx.args.duration,
 					trace_ctx.args.trace_profile,
 					trace_ctx.args.perfetto_config,
-					trace_ctx.args.ring_buffer, prepare_network_capture,
+					trace_ctx.args.ring_buffer, trace_ctx.args.tcpdump,
+					prepare_network_capture,
 					&system_capture_stop))
 			goto err;
-		if (trace_ctx.args.tcpdump) {
-			tcpdump_err = tcpdump_start(trace_capture_output_path(),
-				trace_ctx.args.ring_buffer ? trace_ctx.args.duration : 0);
-			if (tcpdump_err) {
-				pr_err("failed to start tcpdump -i any: %s\n", strerror(-tcpdump_err));
-				goto err;
-			}
+		if (tcpdump_failed()) {
+			tcpdump_err = -EPIPE;
+			pr_err("tcpdump stopped during trace startup\n");
+			goto err;
 		}
 		if ((trace_ctx.args.ring_buffer ?
 		     perfetto_export_native_open_ring(

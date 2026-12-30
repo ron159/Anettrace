@@ -28,6 +28,7 @@ static struct {
 	char path[PATH_MAX];
 	pid_t pid;
 	FILE *log;
+	off_t log_offset;
 	pthread_t reader, stopper;
 	bool started, draining, incomplete;
 	atomic_bool done;
@@ -125,6 +126,12 @@ static int start_child(void)
 		close(fds[0]);
 		return -err;
 	}
+	/* The Perfetto children start after us. Keep the pipe private. */
+	if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) < 0) {
+		err = -errno;
+		close(fds[0]);
+		return err;
+	}
 	input = fdopen(fds[0], "rb");
 	if (!input) {
 		err = errno;
@@ -142,7 +149,7 @@ static int start_child(void)
 
 static int diagnostics(char *buf, size_t size)
 {
-	ssize_t n = pread(fileno(dump.log), buf, size - 1, 0);
+	ssize_t n = pread(fileno(dump.log), buf, size - 1, dump.log_offset);
 
 	if (n < 0)
 		return -errno;
@@ -155,12 +162,21 @@ static int wait_ready(void)
 	char log[4096];
 
 	for (int i = 0; i < 500; i++) {
+		const char *ready, *end;
+
 		if (diagnostics(log, sizeof(log)))
 			return -EIO;
 		if (dump.done)
 			return -EPIPE;
-		if (strstr(log, "listening on any"))
+		ready = strstr(log, "listening on any");
+		end = ready ? strchr(ready, '\n') : NULL;
+		if (end) {
+			/* Show readiness now. Leave later diagnostics for check_counts. */
+			dump.log_offset = end + 1 - log;
+			fwrite(log, 1, dump.log_offset, stderr);
+			fflush(stderr);
 			return 0;
+		}
 		usleep(10000);
 	}
 	return -ETIMEDOUT;

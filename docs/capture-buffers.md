@@ -42,6 +42,8 @@ WHERE t.name = 'cpufreq' AND c.value > 0 GROUP BY t.cpu ORDER BY t.cpu;
 
 ## tcpdump 抓包缓冲
 
+检查输出路径后，先启动 tcpdump。显示 `listening on any` 后才启动系统 Perfetto 并加载 BPF。定时采集仍从 `begin trace...` 附近开始计时，准备阶段不占用指定时长。定时采集的 pcapng 会保留准备阶段收到的报文，这些报文可能缺少线程标注。环形采集仍按停止时刻保留最近的窗口。
+
 `--tcpdump` 单独向 libpcap 请求 256 MiB 缓冲（`-B 262144`），不占用 BPF 的 perf 缓冲或导出队列配额。
 去掉 `--immediate-mode` 后，支持 [TPACKET_V3 的 Linux libpcap](https://github.com/the-tcpdump-group/libpcap/blob/libpcap-1.10.6/pcap-linux.c#L2812-L2853) 可以批量交付报文。标准输出也不再用 `-U` 逐包刷新。
 Linux 上尝试把读取管道设为 1 MiB，系统拒绝时保留原容量。实际抓包缓冲大小取决于设备和 libpcap。
@@ -80,8 +82,8 @@ perf 数据区内存约为 `CPU 缓冲区数量 × 页数 × 系统页大小`，
 - Perfetto 输出默认先尝试 **16 MiB/CPU**，根据实际页大小换算页数。
   分配返回 `ENOMEM` 时，页数逐次减半，最低尝试到 64 页/CPU，成功后日志打印实际容量。
   显式指定 `--perf-buffer-pages` 时按指定值分配；其他分配错误会直接报告。
-- `--capture-trace` 设置 UID、线程或报文过滤时默认使用 **32 MiB 有界队列**。
-  无过滤的 `--force` 全量采集默认使用 **256 MiB**，包括精简、`--trace-tags` 和 `--trace-detail` 模式。
+- `--capture-trace` 未指定 `--force` 时默认使用 **32 MiB 有界队列**。
+  指定 `--force` 时默认使用 **256 MiB**，包括精简、`--trace-tags` 和 `--trace-detail` 模式。设置 UID、线程或报文过滤不会降低该默认值。
   显式指定的 `--capture-queue-mib` 优先，范围为 1..512 MiB。结束时的 `export queue peak` 按 KiB 报告本次队列占用峰值，含记录头。
   采集线程只复制原始事件，工作线程负责关联、编码和写盘。
   8 CPU 设备上，perf 数据区加导出队列分别约为 **160 MiB** 和 **384 MiB**。全量采集再加 `--tcpdump` 时，这三项合计约 **640 MiB**，另有 BPF map、导出状态、线程栈和系统 Perfetto 等开销。
@@ -103,7 +105,7 @@ anettrace --capture-trace --uid 10187 --duration 10 \
 
 # 全量详细突发抓取：以额外内存换取更大的导出积压容量
 anettrace --capture-trace --force --trace-detail --duration 10 \
-  --capture-queue-mib 256 --output burst.pftrace
+  --output burst.pftrace
 ```
 
 8 CPU、4 KiB 页、默认 perf 容量下，队列取 32、128、256 MiB 时，perf 数据区与队列

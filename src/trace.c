@@ -1770,7 +1770,7 @@ static size_t trace_capture_queue_bytes(void)
 	if (trace_ctx.args.capture_queue_mib)
 		return (size_t)trace_ctx.args.capture_queue_mib * 1024 * 1024;
 	/* Even compact and tags modes can queue many raw events per packet. */
-	if (trace_ctx.args.force && !trace_ctx.bpf_args.has_filter)
+	if (trace_ctx.args.force)
 		return 256U * 1024 * 1024;
 	return CAPTURE_QUEUE_BYTES;
 }
