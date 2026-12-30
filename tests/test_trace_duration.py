@@ -65,7 +65,7 @@ printf("%u %u %u",exported,printed,startup_samples);
 #define LIBBPF_MAJOR_VERSION 1
 #define pr_err(...) ((void)0)
 #define pr_warn(...) ((void)0)
-#define pr_info(...) ((void)0)
+#define pr_info(...) do { if (0) printf(__VA_ARGS__); } while (0)
 #define CAPTURE_QUEUE_BYTES 32768
 #define BPF_ANY 0
 struct perf_buffer { int unused; } buffer;
@@ -78,10 +78,12 @@ static void trace_startup_mark(const char *stage) { (void)stage; }
 static size_t trace_capture_queue_bytes(void) { return CAPTURE_QUEUE_BYTES; }
 static int capture_queue_start(size_t size) { (void)size; printf("queue "); return queue_error; }
 static void capture_queue_tick(void) { printf("tick "); }
-static void capture_queue_stop(void) { printf("drained "); }
+static void capture_queue_begin_drain(void) { printf("wait-space "); }
+static size_t capture_queue_stop(void) { printf("drained "); return 42; }
 static void trace_capture_stop(void) { printf("system-stop "); }
 static void perfetto_export_mark_capture_end(void) { printf("cutoff "); }
-static int trace_disable_capture(void) { printf("disable "); return 0; }
+static int disable_result;
+static int trace_disable_capture(void) { printf("disable "); return disable_result; }
 static int perf_buffer__consume(struct perf_buffer *p) { (void)p; printf("consume "); return consume_result; }
 static void ready(void) { printf("enable "); }
 static int raw_poll(void) { printf("raw "); return 0; }
@@ -129,6 +131,9 @@ poll_result = -EINTR;
 consume_result = -EIO;
 printf("%d ", trace_poll());
 poll_result = consume_result = 0;
+disable_result = -EIO;
+printf("%d ", trace_poll());
+disable_result = 0;
 queue_error = -EAGAIN;
 printf("%d ", trace_poll());
 queue_error = 0;
@@ -154,12 +159,14 @@ printf("%d %d", trace_poll(), released);
 ''')
         self.assertEqual(result, ["buffer4096", "enable", "poll", "0",
                                   "buffer4096", "queue", "enable", "poll", "tick",
-                                  "disable", "cutoff", "system-stop", "consume", "drained", "0",
+                                  "disable", "cutoff", "system-stop", "wait-space", "consume", "drained", "0",
                                   "buffer4096", "queue", "enable", "poll",
+                                  "disable", "cutoff", "system-stop", "wait-space", "consume", "drained", "-5",
+                                  "buffer4096", "queue", "enable", "poll", "tick",
                                   "disable", "cutoff", "system-stop", "consume", "drained", "-5",
                                   "buffer4096", "queue", str(-errno.EAGAIN),
                                   "buffer4096", "buffer2048", "buffer1024", "queue", "enable",
-                                  "poll", "tick", "disable", "cutoff", "system-stop", "consume",
+                                  "poll", "tick", "disable", "cutoff", "system-stop", "wait-space", "consume",
                                   "drained", "0",
                                   "buffer4096", str(-errno.ENOMEM),
                                   "buffer4096", str(-errno.ENOMEM),
@@ -169,7 +176,7 @@ printf("%d %d", trace_poll(), released);
                                   "buffer4096", "buffer2048", "buffer1024", "buffer512",
                                   "buffer256", "buffer128", "buffer64", str(-errno.ENOMEM),
                                   "buffer4096", str(-errno.EPERM), str(-errno.ENOENT),
-                                  "enable", "raw", "0", "6"])
+                                  "enable", "raw", "0", "7"])
 
     def run_capture(self, mode, ring=False):
         source = (helpers.ROOT / "src/trace.c").read_text()

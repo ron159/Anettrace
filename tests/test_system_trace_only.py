@@ -10,6 +10,22 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 
+FAKE_TCPDUMP = r'''
+import os, signal, struct, sys, time
+def stop(*_):
+    print("1 packet captured\n0 packets dropped by kernel", file=sys.stderr)
+    sys.exit(0)
+signal.signal(signal.SIGINT, stop)
+data = b"packet-before-perfetto"
+sys.stdout.buffer.write(struct.pack("=IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 262144, 276))
+sys.stdout.buffer.write(struct.pack("=IIII", int(time.time()), 0, len(data), len(data)) + data)
+sys.stdout.buffer.flush()
+with open(os.environ["TCPDUMP_PID_LOG"], "a") as log:
+    log.write(str(os.getpid()) + "\n")
+print("tcpdump: listening on any, link-type LINUX_SLL2", file=sys.stderr, flush=True)
+signal.pause()
+'''
+
 FAKE_PERFETTO = r'''
 import os, re, signal, sys, time
 args = sys.argv[1:]
@@ -18,6 +34,8 @@ if args == ["--version"]:
     print("Perfetto v53.0" if legacy else "Perfetto v54.0 (N/A)")
     sys.exit(0)
 if args == ["--help"]:
+    if "TCPDUMP_PID_LOG" in os.environ:
+        assert os.path.exists(os.environ["TCPDUMP_PID_LOG"])
     with open(os.environ["PROBE_PID_LOG"], "w") as log:
         log.write(str(os.getpid()))
     if os.environ.get("FAKE_MODE") == "help-fail":
@@ -159,6 +177,7 @@ DRIVER = r'''
 #include <sys/wait.h>
 #include <unistd.h>
 #include "trace_capture.h"
+#include "tcpdump.h"
 /* Shell may read/unlink traces but SELinux forbids creating files there.
  * The separately executed fake Perfetto is not subject to this shim.
  */
@@ -243,6 +262,7 @@ static int prepare_network(void) {
 }
 int main(int argc, char **argv) {
     int combined = getenv("COMBINED") != NULL;
+    int with_tcpdump = getenv("TCPDUMP_PID_LOG") != NULL;
     const char *profile = getenv("CAPTURE_PROFILE");
     if (!profile || !profile[0]) profile = "sched";
     if (argc != 5) return 2;
@@ -250,7 +270,7 @@ int main(int argc, char **argv) {
     signal(SIGTERM, stop);
     if (trace_capture_start(argv[1], atoi(argv[2]), profile,
                             argv[4][0] ? argv[4] : NULL,
-                            atoi(argv[3]), combined ? prepare_network : NULL, &stopped)) {
+                            atoi(argv[3]), with_tcpdump, combined ? prepare_network : NULL, &stopped)) {
         int status;
         if (waitpid(-1, &status, WNOHANG) != -1 || errno != ECHILD) return 5;
         return 1;
@@ -283,6 +303,7 @@ int main(int argc, char **argv) {
         }
         trace_capture_stop();
         int result=trace_capture_finish();
+        if (with_tcpdump && tcpdump_finish(true)) return 6;
         if (getenv("ABORT_AFTER_FAILURE")) trace_capture_abort();
         return result ? 1 : 0;
     }
@@ -298,8 +319,9 @@ class CaptureTestCase(unittest.TestCase):
         cls.build = tempfile.TemporaryDirectory(prefix="anettrace-system-build-")
         cls.addClassCleanup(cls.build.cleanup)
         base = Path(cls.build.name)
-        (base / "linux").mkdir()
-        (base / "linux/types.h").write_text("typedef unsigned int __u32;\n")
+        if sys.platform == "darwin":
+            (base / "linux").mkdir()
+            (base / "linux/types.h").write_text("typedef unsigned int __u32;\n")
         # Isolate logging/types only; compile the actual capture/config/trim code.
         (base / "sys_utils.h").write_text('''
 #include <stdio.h>
@@ -331,6 +353,7 @@ typedef unsigned long long u64;
             ] if driver == cls.android_driver else []
             subprocess.run(cmd + target_flags + [str(base / "driver.c"),
                            str(ROOT / "src/trace_capture.c"),
+                           str(ROOT / "src/tcpdump.c"), str(ROOT / "src/pcapng.c"),
                            str(ROOT / "src/perfetto_config.c"),
                            str(ROOT / "src/perfetto_trim.c"),
                            "-o", str(driver)], check=True, capture_output=True)
@@ -590,6 +613,51 @@ class SystemOnlyCaptureTest(CaptureTestCase):
                                 env=self.env, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.output.read_bytes().startswith(b"network\x0a"))
+        self.assert_clean()
+
+    def enable_tcpdump(self):
+        fake = self.base / "tcpdump"
+        fake.write_text(f"#!{sys.executable}\n" + FAKE_TCPDUMP)
+        fake.chmod(0o755)
+        self.tcpdump_pid = self.base / "tcpdump.pid"
+        self.env.update(COMBINED="1", TCPDUMP_PID_LOG=str(self.tcpdump_pid))
+
+    def test_tcpdump_listens_before_perfetto_and_survives_restart(self):
+        self.enable_tcpdump()
+        self.env.update(SLOW_NETWORK_PREPARE="1", ACK_WRITTEN=str(self.base / "ack"))
+        result = self.run_capture()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.count(b"listening on any"), 1)
+        self.assertLess(result.stderr.index(b"listening on any"),
+                        result.stderr.index(b"restarting system Perfetto"))
+        self.assertLess(result.stderr.index(b"system Perfetto sched capture started"),
+                        result.stderr.index(b"1 packet captured"))
+        self.assertIn(b"packet-before-perfetto", self.output.with_suffix(".pcapng").read_bytes())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(self.tcpdump_pid.read_text()), 0)
+        self.assert_clean()
+
+    def test_tcpdump_failure_prevents_perfetto_launch(self):
+        self.enable_tcpdump()
+        packets = self.output.with_suffix(".pcapng")
+        packets.write_bytes(b"keep")
+        result = self.run_capture()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(b"failed to start tcpdump", result.stderr)
+        self.assertFalse(self.probe_pid_log.exists())
+        self.assertFalse(self.pid_log.exists())
+        self.assertEqual(packets.read_bytes(), b"keep")
+        self.assert_clean()
+
+    def test_perfetto_failure_reaps_tcpdump_without_publishing(self):
+        self.enable_tcpdump()
+        self.env["FAKE_MODE"] = "help-fail"
+        result = self.run_capture(ring=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertTrue(self.probe_pid_log.exists())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(self.tcpdump_pid.read_text()), 0)
+        self.assertFalse(self.output.with_suffix(".pcapng").exists())
         self.assert_clean()
 
     def test_failed_companion_discards_only_owned_startup_files(self):

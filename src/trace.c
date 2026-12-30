@@ -1769,9 +1769,8 @@ static size_t trace_capture_queue_bytes(void)
 {
 	if (trace_ctx.args.capture_queue_mib)
 		return (size_t)trace_ctx.args.capture_queue_mib * 1024 * 1024;
-	/* Full unfiltered stage capture produces many records per packet. */
-	if (trace_ctx.args.force && trace_ctx.args.trace_detail &&
-	    !trace_ctx.bpf_args.has_filter)
+	/* Even compact and tags modes can queue many raw events per packet. */
+	if (trace_ctx.args.force)
 		return 256U * 1024 * 1024;
 	return CAPTURE_QUEUE_BYTES;
 }
@@ -1885,12 +1884,16 @@ int trace_poll()
 		perfetto_export_mark_capture_end();
 		if (capture_async)
 			trace_capture_stop();
+		if (capture_async && !disable_err)
+			capture_queue_begin_drain();
 		drain_err = perf_buffer__consume(pb);
 		if (drain_err < 0 && (err >= 0 || err == -EINTR))
 			err = drain_err;
 		if (capture_async) {
-			capture_queue_stop();
+			size_t peak = capture_queue_stop();
+
 			capture_async = false;
+			pr_info("export queue peak: %zu KiB\n", (peak + 1023) / 1024);
 		}
 	}
 	perf_buffer__free(pb);

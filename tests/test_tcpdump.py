@@ -120,7 +120,7 @@ signal.pause()
         fake.chmod(0o700)
 
     def capture(self, rows, events="", link=276, nano=True, window=0, end=0,
-                success=True, exists=False, tail=b"", **options):
+                success=True, exists=False, tail=b"", excluded=None, **options):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         base = Path(temp.name)
@@ -134,6 +134,14 @@ signal.pause()
                                 cwd=base, env=env, input=events.encode(), capture_output=True, timeout=15)
         self.assertEqual(result.returncode == 0, success, result)
         self.assertGreaterEqual(result.returncode, 0)
+        if success:
+            self.assertEqual(result.stderr.count(b"tcpdump: listening on any"), 1)
+            self.assertLess(result.stderr.index(b"tcpdump: listening on any"),
+                            result.stderr.index(b"tcpdump -i any: capturing"))
+            self.assertLess(result.stderr.index(b"tcpdump -i any: capturing"),
+                            result.stderr.index(b"packets captured"))
+        if excluded is not None:
+            self.assertIn(f"packets outside capture window: {excluded}\n".encode(), result.stdout)
         if "PATH" in options:
             self.assertIn(b"cannot execute tcpdump", result.stderr)
         self.assertFalse(set(base.iterdir()) - {base / "fixture", output})
@@ -203,13 +211,13 @@ signal.pause()
         # The delayed block spans enough time to overwrite both ring segments.
         rows = [(t, b"frame", 5) for t in (4 * NS - 1, 4 * NS, 5 * NS, 5 * NS + 1,
                                           6 * NS, 7 * NS)]
-        output = self.capture(rows, window=1, end=5 * NS, DELAY_BLOCK="1")
+        output = self.capture(rows, window=1, end=5 * NS, excluded=4, DELAY_BLOCK="1")
         self.assertEqual([row[:3] for row in read_packets(output)], rows[1:3])
 
     def test_buffered_stdout_is_drained_through_eof(self):
         data = bytes(range(256)) * 1024
         rows = [(2 * NS + i * 1000, data, len(data)) for i in range(6)]
-        output = self.capture(rows, nano=False, end=2 * NS + 4000, FLUSH_ON_STOP="1")
+        output = self.capture(rows, nano=False, end=2 * NS + 4000, excluded=1, FLUSH_ON_STOP="1")
         self.assertEqual([row[:3] for row in read_packets(output, nano=False)], rows[:5])
 
     def test_errors_cleanup_and_explicit_loss(self):

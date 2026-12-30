@@ -22,6 +22,7 @@
 #include "output.h"
 #include "perfetto_config.h"
 #include "perfetto_trim.h"
+#include "tcpdump.h"
 #include "trace_capture.h"
 
 #define PERFETTO_READY_TIMEOUT_MS 30000
@@ -1078,7 +1079,7 @@ static void cleanup_temporary(bool failed)
 
 int trace_capture_start(const char *output, __u32 duration_s,
 			const char *profile, const char *perfetto_config,
-			bool ring_buffer, int (*prepare_network)(void),
+			bool ring_buffer, bool with_tcpdump, int (*prepare_network)(void),
 			const volatile sig_atomic_t *stop)
 {
 	bool system_only = !prepare_network;
@@ -1099,7 +1100,7 @@ int trace_capture_start(const char *output, __u32 duration_s,
 	capture.ring_input = capture.ring_output = -1;
 	capture.ring_buffer = ring_buffer;
 	capture.system_only = system_only;
-	if (!duration_s || (!profile && !perfetto_config))
+	if (!duration_s || (!profile && !perfetto_config) || (system_only && with_tcpdump))
 		return -EINVAL;
 	if (duration_s > UINT_MAX - allowance_s)
 		return -EOVERFLOW;
@@ -1133,6 +1134,19 @@ int trace_capture_start(const char *output, __u32 duration_s,
 			goto fail;
 	}
 #endif
+	/* Start once, before even probing Perfetto. A slow BPF setup can
+	 * restart Perfetto below without interrupting the packet stream. */
+	if (with_tcpdump && !*stop) {
+		err = tcpdump_start(capture.output, ring_buffer ? duration_s : 0);
+		if (err) {
+			pr_err("failed to start tcpdump -i any: %s\n", strerror(-err));
+			goto fail;
+		}
+	}
+	if (*stop) {
+		err = -EINTR;
+		goto fail;
+	}
 	err = perfetto_supports_notify(&notify_ready);
 	if (err) {
 		pr_err("failed to query Perfetto capabilities: %s\n", strerror(-err));
@@ -1354,6 +1368,10 @@ fail:
 		close(config_fd);
 	if (system_fd >= 0)
 		close(system_fd);
+	if (with_tcpdump)
+		tcpdump_finish(false);
+	/* No network output was opened during startup. */
+	capture.network_trace[0] = '\0';
 	trace_capture_abort();
 	pr_err("failed to start trace capture: %s\n", strerror(-err));
 	return err;
@@ -1404,11 +1422,6 @@ fail:
 const char *trace_capture_network_path(void)
 {
 	return capture.network_trace[0] ? capture.network_trace : NULL;
-}
-
-const char *trace_capture_output_path(void)
-{
-	return capture.output;
 }
 
 void trace_capture_stop(void)

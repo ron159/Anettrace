@@ -145,6 +145,29 @@ static void immediate_stop(void)
     assert(delivered == 100 && !queue_lost && kernel_lost == 23);
 }
 
+static void final_drain(void)
+{
+    unsigned char sample[128];
+    /* Only one normal record fits. The final perf backlog must still drain. */
+    assert(!capture_queue_start(160));
+    capture_queue_begin_drain();
+    for (unsigned id = 0; id < 1000; id++) {
+        fill(sample, sizeof(sample), id);
+        capture_queue_event(sample, id % 8, sizeof(sample));
+    }
+    capture_queue_lost(3, 23);
+    /* A record too large for the entire ring can never fit. */
+    unsigned char oversized[200] = {0};
+    capture_queue_event(oversized, 0, sizeof(oversized));
+    size_t peak = capture_queue_stop();
+    assert(peak >= sizeof(sample) && peak <= 160);
+    assert(delivered == 1000 && queue_lost == 1 && kernel_lost == 23);
+    /* A new live session must return to non-blocking production. */
+    delivered = expected = 0;
+    queue_lost = kernel_lost = 0;
+    slow_exporter();
+}
+
 static void wrap_and_reuse(void)
 {
     unsigned char sample[257];
@@ -179,6 +202,8 @@ int main(int argc, char **argv)
         slow_exporter();
     else if (!strcmp(argv[1], "stop"))
         immediate_stop();
+    else if (!strcmp(argv[1], "drain"))
+        final_drain();
     else if (!strcmp(argv[1], "wrap"))
         wrap_and_reuse();
     else
@@ -222,6 +247,9 @@ class CaptureQueueTests(unittest.TestCase):
 
     def test_stop_drains_queued_samples_and_kernel_loss(self):
         self.run_case("stop")
+
+    def test_final_perf_backlog_waits_for_space_only_after_disable(self):
+        self.run_case("drain")
 
     def test_ring_wrap_preserves_bytes_and_sessions_can_restart(self):
         self.run_case("wrap")
