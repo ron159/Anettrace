@@ -367,7 +367,7 @@ static void do_parse_args(int argc, char *argv[])
 			.type = OPTION_U32,
 			.set = &capture_queue_set,
 			.desc = "raw event export queue in MiB: 1..512; requires --capture-trace;\n"
-				"                     default 32, or 256 for unfiltered --force --trace-detail",
+				"                     default 32, or 256 for unfiltered --force in any mode",
 		},
 		{
 			.lname = "output", .dest = &trace_args->output,

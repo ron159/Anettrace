@@ -20,15 +20,16 @@ struct queue_record {
 
 static struct {
 	pthread_mutex_t lock;
-	pthread_cond_t available;
+	pthread_cond_t available, space;
 	pthread_t thread;
 	unsigned char *data;
-	size_t capacity, head, tail, used;
+	size_t capacity, head, tail, used, peak;
 	__u64 dropped, kernel_lost;
-	bool stopping, tick;
+	bool draining, stopping, tick;
 } queue = {
 	.lock = PTHREAD_MUTEX_INITIALIZER,
 	.available = PTHREAD_COND_INITIALIZER,
+	.space = PTHREAD_COND_INITIALIZER,
 };
 
 /* Both copies run under the short queue lock, never during export or I/O. */
@@ -78,6 +79,8 @@ static void *capture_export_worker(void *unused)
 		queue_read(&record, sizeof(record));
 		if (record.size)
 			queue_read(sample.data, record.size);
+		if (queue.draining)
+			pthread_cond_signal(&queue.space);
 		pthread_mutex_unlock(&queue.lock);
 		if (record.lost)
 			perfetto_export_lost(record.cpu, record.lost);
@@ -108,9 +111,9 @@ int capture_queue_start(size_t capacity)
 	for (size_t i = 0; i < capacity; i += 4096)
 		((volatile unsigned char *)queue.data)[i] = 0;
 	queue.capacity = capacity;
-	queue.head = queue.tail = queue.used = 0;
+	queue.head = queue.tail = queue.used = queue.peak = 0;
 	queue.dropped = queue.kernel_lost = 0;
-	queue.stopping = queue.tick = false;
+	queue.draining = queue.stopping = queue.tick = false;
 	err = pthread_create(&queue.thread, NULL, capture_export_worker, NULL);
 	if (err) {
 		free(queue.data);
@@ -122,9 +125,15 @@ int capture_queue_start(size_t capacity)
 
 static void capture_queue_push(const void *data, struct queue_record record)
 {
+	size_t needed = sizeof(record) + (size_t)record.size;
+
 	pthread_mutex_lock(&queue.lock);
-	if (record.size > MAX_SAMPLE_BYTES ||
-	    sizeof(record) + (size_t)record.size > queue.capacity - queue.used) {
+	/* Live perf rings must keep moving. Once BPF is off, the backlog is
+	 * finite and the worker can make room without causing kernel drops. */
+	while (queue.draining && record.size <= MAX_SAMPLE_BYTES &&
+	       needed <= queue.capacity && needed > queue.capacity - queue.used)
+		pthread_cond_wait(&queue.space, &queue.lock);
+	if (record.size > MAX_SAMPLE_BYTES || needed > queue.capacity - queue.used) {
 		if (record.lost)
 			queue.kernel_lost += record.lost;
 		else
@@ -134,6 +143,8 @@ static void capture_queue_push(const void *data, struct queue_record record)
 		queue_write(&record, sizeof(record));
 		if (record.size)
 			queue_write(data, record.size);
+		if (queue.used > queue.peak)
+			queue.peak = queue.used;
 		if (empty)
 			pthread_cond_signal(&queue.available);
 	}
@@ -159,10 +170,17 @@ void capture_queue_tick(void)
 	pthread_mutex_unlock(&queue.lock);
 }
 
-void capture_queue_stop(void)
+void capture_queue_begin_drain(void)
+{
+	pthread_mutex_lock(&queue.lock);
+	queue.draining = true;
+	pthread_mutex_unlock(&queue.lock);
+}
+
+size_t capture_queue_stop(void)
 {
 	if (!queue.data)
-		return;
+		return 0;
 	pthread_mutex_lock(&queue.lock);
 	queue.stopping = true;
 	pthread_cond_signal(&queue.available);
@@ -170,4 +188,5 @@ void capture_queue_stop(void)
 	pthread_join(queue.thread, NULL);
 	free(queue.data);
 	queue.data = NULL;
+	return queue.peak;
 }

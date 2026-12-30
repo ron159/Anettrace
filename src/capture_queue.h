@@ -12,7 +12,9 @@ int capture_queue_start(size_t capacity);
 void capture_queue_event(const void *data, int cpu, __u32 size);
 void capture_queue_lost(int cpu, __u64 count);
 void capture_queue_tick(void);
-/* Joins the exporter after draining all accepted records. */
-void capture_queue_stop(void);
+/* After disabling BPF, allow the final perf backlog to wait for space. */
+void capture_queue_begin_drain(void);
+/* Join the exporter and return peak occupancy in bytes. */
+size_t capture_queue_stop(void);
 
 #endif

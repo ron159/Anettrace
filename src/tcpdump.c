@@ -329,10 +329,13 @@ static int publish_pcapng(void)
 	if (link(temp, dump.path))
 		err = -errno;
 #endif
-	if (!err)
+	if (!err) {
 		printf("pcapng: %s\npackets: %" PRIu64 ", with thread: %" PRIu64
 		       ", ambiguous: %" PRIu64 "\n", dump.path, stats.frames,
 		       stats.matched, stats.ambiguous);
+		/* The pipe also carries post-stop packets and expired ring history. */
+		printf("packets outside capture window: %" PRIu64 "\n", dump.count - stats.frames);
+	}
 cleanup:
 	unlink(temp);
 	return err;
