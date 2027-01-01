@@ -165,6 +165,7 @@ DRIVER = r'''
 #undef clock_gettime
 #undef fork
 #undef kill
+#undef access
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -178,6 +179,16 @@ DRIVER = r'''
 #include <unistd.h>
 #include "trace_capture.h"
 #include "tcpdump.h"
+/* Model a competing writer winning just after a negative existence check.
+ * FAIL_MERGE creates the real file, but access() still reports the old state. */
+int capture_test_access(const char *path, int mode) {
+    const char *raced = getenv("STALE_OUTPUT_CHECK");
+    if (raced && mode == F_OK && !strcmp(path, raced)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return access(path, mode);
+}
 /* Shell may read/unlink traces but SELinux forbids creating files there.
  * The separately executed fake Perfetto is not subject to this shim.
  */
@@ -342,6 +353,7 @@ typedef unsigned long long u64;
                "-DANETTRACE_TEST_OPLUS_DEBUG_ENV",
                "-Dpoll=capture_test_poll", "-Dclock_gettime=capture_test_clock_gettime",
                "-Dfork=capture_test_fork", "-Dkill=capture_test_kill",
+               "-Daccess=capture_test_access",
                f"-I{base}", f"-I{ROOT / 'src'}"]
         if sys.platform == "darwin":
             cmd += ["-DCLOCK_BOOTTIME=CLOCK_MONOTONIC"]
@@ -499,6 +511,14 @@ class SystemOnlyCaptureTest(CaptureTestCase):
         self.assertIn(str(traces[0]).encode(), result.stderr)
         self.assertIn(b"bytes=", result.stderr)
         self.assertFalse(self.output.exists())
+        self.assert_failed_cleanup(result.stderr)
+
+    def test_merge_does_not_replace_output_after_stale_check(self):
+        self.env.update(COMBINED="1", FAIL_MERGE="1", STALE_OUTPUT_CHECK=str(self.output))
+        result = self.run_capture()
+        self.assertEqual(self.output.read_bytes(), b"keep")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(b"failed to create trace", result.stderr)
         self.assert_failed_cleanup(result.stderr)
 
     def test_merge_failure_and_repeated_abort_keep_both_original_traces(self):
