@@ -12,6 +12,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -1037,12 +1040,21 @@ static int merge_traces(void)
 close_output:
 	if (close(fd) && !err)
 		err = -errno;
-	if (!err && !access(capture.output, F_OK))
-		err = -EEXIST;
-	if (!err && rename(temporary, capture.output))
+	/* Publish only if the name is still free, even with concurrent writers. */
+#ifdef SYS_renameat2
+	if (!err) {
+		if (!syscall(SYS_renameat2, AT_FDCWD, temporary, AT_FDCWD,
+			     capture.output, 1 /* RENAME_NOREPLACE */))
+			return 0;
+		if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP)
+			err = -errno;
+	}
+#endif
+	/* The temporary file is in the same directory as the final trace. */
+	if (!err && link(temporary, capture.output))
 		err = -errno;
-	if (err)
-		unlink(temporary);
+	if (unlink(temporary))
+		pr_warn("failed to remove temporary trace %s: %s\n", temporary, strerror(errno));
 	return err;
 }
 
